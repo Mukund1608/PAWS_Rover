@@ -9,8 +9,8 @@ Build order (from project brief):
 2. ~~Haversine bearing calculation~~ — **done**
 3. ~~Proportional controller (heading error → motor differential)~~ — **done**
 4. ~~Enum-based FSM (INITIALIZING → SEARCHING → APPROACHING → COMFORTING → DELIVERING → REPORTING → RETURNING)~~ — **done**
-5. **Visual servoing for final approach** — next up
-6. VFH obstacle avoidance — stretch goal, not started
+5. ~~Visual servoing for final approach~~ — **done**
+6. VFH obstacle avoidance — **stretch goal, next/last item**
 
 Nothing has been wrapped in a ROS1 node yet — everything so far is pure Python/NumPy core logic + pytest + matplotlib validation, per the agreed workflow. ROS glue is deliberately deferred until you confirm each core module.
 
@@ -25,22 +25,29 @@ nav/
     bearing.py                # haversine_distance / bearing_deg
     heading_controller.py     # wrap_to_180 / compute_motor_commands
     mission_fsm.py             # MissionState / MissionEvent / MissionFSM / Target
+    visual_servo.py            # Detection / compute_target_bearing / is_target_reached
   tests/
     test_gps_utils.py
     test_lawnmower.py
     test_bearing.py
     test_heading_controller.py
     test_mission_fsm.py
+    test_visual_servo.py
   scripts/
     visualize_lawnmower.py            -> scripts/lawnmower_preview.png
     visualize_bearing.py              -> scripts/bearing_preview.png
     visualize_heading_controller.py   -> scripts/heading_controller_preview.png
+    visualize_visual_servo.py         -> scripts/visual_servo_preview.png
   conftest.py       # adds repo root to sys.path so `paws_nav` imports work without installing
   requirements.txt  # numpy, pytest, matplotlib
   .venv/            # local virtualenv (numpy, pytest, matplotlib installed)
 ```
 
-No git repo yet — nothing has been committed.
+Git repo lives at the PAWS_RoverCode root (one level up from `nav/`), pushed to
+https://github.com/Mukund1608/PAWS_Nav — `main` tracks `origin/main`.
+Note: the `nav/.venv` symlinks point at a Homebrew `python@3.14` install: if
+`.venv/bin/python` ever comes up broken (e.g. after a `brew` upgrade/cleanup),
+`brew install python@3.14` restores it without needing to recreate the venv.
 
 ## What each module does
 
@@ -86,9 +93,18 @@ No git repo yet — nothing has been committed.
   - **No transition out of RETURNING yet** — what happens after the rover gets home (idle? re-arm?) hasn't been decided, so RETURNING is currently terminal. Add the transition once that's decided.
   - Pure Python, no ROS — same "core logic first" pattern as the other 3 modules. A future ROS node translates incoming messages (CV detections, GPS proximity checks, actuator "done" signals) into `MissionEvent` calls and publishes `.state`.
 
+### `visual_servo.py`
+- `Detection` dataclass: `offset_x_px` (signed horizontal pixel offset from image center, positive = right), `bbox_width_px`, `bbox_height_px`, `image_width_px`, `image_height_px`.
+- `compute_target_bearing(current_heading_deg, detection, camera_fov_deg) -> degrees` — maps the pixel offset linearly to an angular correction (`offset / half_width * fov/2`), adds it to `current_heading_deg`, wraps via `heading_controller.wrap_to_180`. Output is a drop-in `target_bearing_deg` for `heading_controller.compute_motor_commands` — **no separate motor-mixing logic lives here**, it reuses the existing controller.
+- `is_target_reached(detection, reached_area_ratio) -> bool` — fires `MissionEvent.TARGET_REACHED` once bbox area / image area crosses `reached_area_ratio`. Vision-only "close enough" proxy, no range sensor.
+- Locked-in decisions:
+  - `camera_fov_deg` and `reached_area_ratio` are **required, no defaults** — both are physical-rig properties (lens FOV, target size vs. camera geometry) that need calibrating per hardware, same reasoning as `lawnmower`'s required `swath_width_m`.
+  - Only horizontal offset is used for steering (no vertical/pitch correction) — this drives ground-plane heading only, consistent with the rest of the stack being 2D/ENU-based.
+  - This module drives the APPROACHING state; `MissionFSM.handle_event(TARGET_REACHED)` (from `mission_fsm.py`) is the caller's responsibility once `is_target_reached` returns `True` — not wired together yet, that's ROS-node/integration glue.
+
 ## Test status
 
-45 tests passing across all 5 modules (`gps_utils`: 5, `lawnmower`: 12, `bearing`: 10, `heading_controller`: 9, `mission_fsm`: 9). Run with:
+53 tests passing across all 6 modules (`gps_utils`: 5, `lawnmower`: 12, `bearing`: 10, `heading_controller`: 9, `mission_fsm`: 9, `visual_servo`: 8). Run with:
 
 ```
 .venv/bin/python -m pytest -q
@@ -100,16 +116,15 @@ No git repo yet — nothing has been committed.
 .venv/bin/python scripts/visualize_lawnmower.py
 .venv/bin/python scripts/visualize_bearing.py
 .venv/bin/python scripts/visualize_heading_controller.py
+.venv/bin/python scripts/visualize_visual_servo.py
 ```
 
 ## Picking this back up
 
-Next task: **visual servoing for final approach** (drives the APPROACHING state — steering the rover toward the target using camera feedback rather than GPS bearing, presumably handing off to COMFORTING once close enough). Before writing it, need to clarify:
-- What's the visual input — bounding box centroid from a CV model? Pixel offset from image center? Depth estimate for distance?
-- What does it output — same normalized `[-1, 1]` left/right motor commands as `heading_controller.compute_motor_commands`, so it can be a drop-in replacement/extension during APPROACHING? Or a different interface (e.g. target heading correction to feed into the existing controller)?
-- What signals `TARGET_REACHED` (APPROACHING → COMFORTING) — a distance/size threshold on the bounding box? A separate range sensor?
+Next task: **VFH (Vector Field Histogram) obstacle avoidance** — the last item in the build order, called out as a stretch goal. Before writing it, need to clarify:
+- What's the obstacle input — a simulated/fake range-sensor sweep for now (since no hardware sensor integration has happened yet), or a specific sensor model (LIDAR scan, ultrasonic array, depth camera) to target?
+- Where does VFH plug in — does it override the lawnmower path during SEARCHING, override the visual-servo bearing during APPROACHING, or run as a general "steering correction" layer under any GPS/vision-driven target bearing?
 - Still pure Python/core-logic-first, ROS node deferred, per the established workflow?
+- Given it's explicitly a stretch goal: confirm this is still the priority, vs. considering the core build order (steps 1–5) complete and moving to ROS integration/hardware bring-up instead.
 
-No git repo yet — nothing has been committed at any point in this project.
-
-Everything above (this file, plus the 5 modules/tests/scripts) is checked into the working directory as-is; nothing needs to be redone to resume.
+Everything above (this file, plus all 6 modules/tests/scripts) is checked into the working directory as-is, committed to git, and pushed to https://github.com/Mukund1608/PAWS_Nav (`main` branch); nothing needs to be redone to resume.
