@@ -1,6 +1,6 @@
 # PAWS Nav Stack — Progress Checkpoint
 
-Last updated: 2026-07-07
+Last updated: 2026-07-13
 
 ## Where we are in the build order
 
@@ -26,6 +26,7 @@ nav/
     heading_controller.py     # wrap_to_180 / compute_motor_commands
     mission_fsm.py             # MissionState / MissionEvent / MissionFSM / Target
     visual_servo.py            # Detection / compute_target_bearing / is_target_reached
+    path_planning.py           # CircleObstacle / BoxObstacle / plan_path (A*)  [uncommitted]
   tests/
     test_gps_utils.py
     test_lawnmower.py
@@ -33,14 +34,23 @@ nav/
     test_heading_controller.py
     test_mission_fsm.py
     test_visual_servo.py
+    test_path_planning.py      # [uncommitted]
   scripts/
     visualize_lawnmower.py            -> scripts/lawnmower_preview.png
     visualize_bearing.py              -> scripts/bearing_preview.png
     visualize_heading_controller.py   -> scripts/heading_controller_preview.png
     visualize_visual_servo.py         -> scripts/visual_servo_preview.png
+    simulate_mission.py                     -> scripts/mission_demo.gif                    [uncommitted]
+    simulate_pybullet_obstacle_course.py     -> scripts/pybullet_obstacle_course.gif        [uncommitted]
+    simulate_pet_rescue.py                  -> scripts/pet_rescue_demo.gif                 [uncommitted]
+  13463_Australian_Cattle_Dog_v3.obj    # dog model (5.4MB), + .mtl + 2 texture jpgs below  [uncommitted]
+  13463_Australian_Cattle_Dog_v3.mtl    # material, references the two textures            [uncommitted]
+  Australian_Cattle_Dog_dif.jpg         # diffuse texture                                  [uncommitted]
+  Australian_Cattle_Dog_bump.jpg        # bump map (unused by pybullet's GEOM_MESH loader)  [uncommitted]
+  dragon-studio-free-dog-bark-419014.mp3  # bark sound, played via macOS `afplay`           [uncommitted]
   conftest.py       # adds repo root to sys.path so `paws_nav` imports work without installing
   requirements.txt  # numpy, pytest, matplotlib
-  .venv/            # local virtualenv (numpy, pytest, matplotlib installed)
+  .venv/            # local virtualenv (numpy, pytest, matplotlib installed) -- pybullet is NOT here, see "demo track" below
 ```
 
 Git repo lives at the PAWS_RoverCode root (one level up from `nav/`), pushed to
@@ -119,12 +129,59 @@ Note: the `nav/.venv` symlinks point at a Homebrew `python@3.14` install: if
 .venv/bin/python scripts/visualize_visual_servo.py
 ```
 
+## Demo track: path planning + 3D simulation (in progress, not yet committed)
+
+Separate from the build order above, there's an active push to get a visual, demoable simulation working for course presentations (a meeting demo, then a bigger "final review" ask). This is all currently **uncommitted in the working directory** — nothing in this section has been pushed to GitHub yet, by your explicit request ("don't commit this gif part yet, I'm not fully sold on it"). Don't commit any of it without checking first.
+
+### `path_planning.py` (new paws_nav module, pulled forward from the VFH stretch goal)
+- `CircleObstacle(center, radius_m)` / `BoxObstacle(min_corner, max_corner)` — obstacle primitives, ENU meters.
+- `build_occupancy_grid(bounds, cell_size_m, obstacles, inflation_m=0.0)` — rasterizes obstacles onto a grid.
+- `plan_path(start_enu, goal_enu, bounds, cell_size_m, obstacles, inflation_m=0.0) -> (N,2) ndarray` — 8-connected A* over the grid, Euclidean heuristic, simplified to direction-change waypoints only (same sparse-waypoint philosophy as `lawnmower`). Raises `ValueError` if start/goal are out of bounds, inside an obstacle, or the goal is unreachable.
+- Locked-in decision: this is optimal **for the grid graph**, not exactly the true continuous-space shortest path — a coarse `cell_size_m` can look "steppy" even though it's optimal on that grid.
+- 8 tests in `tests/test_path_planning.py`, all passing (61 total across the 7 core modules now).
+
+### 3D simulation scripts (`nav/scripts/`, all uncommitted)
+- `simulate_mission.py` — matplotlib 2D animation of the original SEARCHING→APPROACHING→COMFORTING mission (lawnmower + heading_controller + mission_fsm + visual_servo). Works, GIF at `mission_demo.gif`. Uses `nav/.venv` (matplotlib), no new deps.
+- `simulate_pybullet_obstacle_course.py` — first PyBullet demo: Husky rover navigates around one block + one tree to a fixed goal via `path_planning.plan_path`. **Bug fixed**: heading update was accidentally multiplying turn rate by `DT`, making steering too weak to track closely-spaced A* waypoints, so the rover would overshoot and circle forever instead of converging — fixed by matching `simulate_mission.py`'s pattern (turn-rate term is a per-step update, not scaled by `DT`). Works now, GIF at `pybullet_obstacle_course.gif`.
+- `simulate_pet_rescue.py` — **the one built for the presentation, current/working version.** Husky rover idles near 3 trees (`MissionFSM` in SEARCHING) until triggered — in `--live` mode, pressing SPACE fires `MissionEvent.TARGET_DETECTED`, plays a real dog bark (`afplay` on the mp3 asset, best-effort, falls back to a print if `afplay` is unavailable), and calls `path_planning.plan_path` to route around the trees to the pet's location. Rover then autonomously drives there (`heading_controller`) and fires `TARGET_REACHED` roughly `SAFE_STOP_DISTANCE_M` (1.5m) short of the pet, not on top of it. Run modes:
+  - `conda run -n paws_sim3d python scripts/simulate_pet_rescue.py --live` — interactive GUI. **This is the one to run at the presentation.** Confirmed working end-to-end multiple times: window opens, controls respond, rover navigates and stops at a safe distance.
+  - `conda run -n paws_sim3d python scripts/simulate_pet_rescue.py --save scripts/pet_rescue_demo.gif` — headless, auto-triggers after ~20 steps (no real keyboard in headless mode) using the pet's initial spawn position. Re-rendered and visually confirmed after every change below.
+  - **Controls (settled on arrow keys, not mouse-drag)**: arrow keys move the pet (in fixed world/ENU directions, not camera-relative) while SEARCHING; SPACE triggers; **R fully resets** (rover, pet, and mission state all back to their starting positions) so you can run multiple cases without restarting the script. The pet is a plain static (mass=0) body now — mouse-drag was tried first (real mass + collision so PyBullet's built-in drag would work) but you found it hard to use, so it was replaced with arrow-key movement (`set_pet_pose` just repositions it directly each frame).
+  - **Bug fixed — key detection**: `p.KEY_WAS_TRIGGERED` appeared to fire on more than one frame per physical press on this machine (likely OS key-repeat feeding into pybullet's event queue), which made the reset silently re-fire on the frame right after a SPACE trigger and undo it — looked exactly like "SPACE doesn't work after resetting." Fixed by doing manual rising-edge detection off `KEY_IS_DOWN` with our own previous-frame tracking instead (same reliable pattern the arrow-key movement already used).
+  - **Bug fixed — silent failure**: when the pet is moved somewhere `plan_path` can't reach (inside a tree's inflated radius, or off the edge — though bounds are hard-clamped so that specific case can't happen via arrow keys), the failure message was only ever `print()`ed to the terminal, invisible to someone watching the PyBullet window. It now also shows as red on-screen text (`FAIL_MESSAGE_POS`) for ~3 seconds.
+  - **Bug fixed — rover drove into the pet**: `TARGET_REACHED` used to fire once within `WAYPOINT_TOLERANCE_M` (0.3m) of the *last A\* waypoint*, which **is** the pet's exact coordinates — meaning the rover ended up almost on top of it. First fix attempt (larger tolerance only on the final waypoint index) didn't work because A*'s simplified path often bunches its last couple of waypoints close together near the goal, so by the time `wp_idx` reached the final index the rover was often already inside the safe radius. Real fix: check distance to the true goal (`self.goal`) every step, independent of which waypoint index is currently being chased. Verified stopping at ~1.49m against a target of 1.5m.
+  - **Bug fixed — crash on window close**: `pybullet.error: Not connected to physics server` after closing the window, in two places — inside the `run_live` loop (`p.isConnected()` check has a race with the window actually closing) and in `run()`'s final unconditional `p.disconnect()`. Both now guarded (`except p.error` / `if p.isConnected()`).
+  - **Status text repositioned**: moved from a spot that landed mid-screen (competing with the rover/trees) to `STATUS_TEXT_POS = [2.0, 2.0, 0.5]`, picked empirically by rendering a visible marker there and checking which world coordinate actually lands near the bottom of the frame -- pybullet debug text/lines don't show up in the offscreen `getCameraImage` captures used for GIF rendering, so this had to be verified with a substitute real-geometry marker, not the text itself.
+  - Environment scaled up: `BOUNDS` is now 32×20m (was 20×14m), trees spread further apart (radius 2.0m, was 1.5m).
+  - Camera: switched from a top-down view (`pitch=-75`) to a lower, more head-on start view (`pitch=-20`, `yaw=-40`, target roughly centered) — but this is only the *initial* framing in `--live`; PyBullet's GUI lets you freely orbit (left-drag) and zoom (scroll wheel) at any time afterward, independent of this default.
+  - **Real dog model**: the orange sphere placeholder is now `13463_Australian_Cattle_Dog_v3.obj` (+ `.mtl` + 2 texture jpgs), loaded as a `GEOM_MESH` visual shape (no collision — still just a position tracked in Python, same as the sphere it replaced). Model authored Z-up in 3ds Max, which matches pybullet's world convention directly, no axis remapping needed. Scaled to `DOG_MODEL_SCALE = 1.2 / 38.6728` (~1.2m nose-to-tail) — bigger than real life (~0.7m) but comparable to the Husky's footprint, so it stays visible from the zoomed-out default camera instead of blending into the checkered ground (confirmed by rendering: at true-to-life scale it was essentially invisible from 26m out, even though a close-up test frame showed it loading correctly).
+  - Design note flagged to you, not yet resolved: the pet is visible in the scene from frame 1 rather than being hidden until found — only the rover's *behavior* (idling until SPACE) demonstrates it doesn't "know" yet. Say the word if you want it actually hidden until triggered.
+  - Design note flagged to you, not yet resolved: moving the pet into a tree's footprint is currently handled by *failing gracefully* (red message, stays in SEARCHING) rather than being *prevented* (e.g. clamping arrow-key movement the way bounds already clamp it). Say the word if you'd rather it be prevented outright.
+
+### Why a separate conda env (`paws_sim3d`)
+PyPI only ships **Linux** wheels for `pybullet` — pip always tries to compile from source on macOS, and that source build fails here (Bullet's C++ doesn't compile cleanly with the current Xcode/clang). conda-forge ships prebuilt macOS binaries, so PyBullet lives in a separate conda env, not `nav/.venv`:
+
+```
+brew install miniforge   # already done
+conda create -n paws_sim3d -c conda-forge python=3.12 pybullet numpy pillow   # already done
+conda run -n paws_sim3d python scripts/simulate_pet_rescue.py --live
+```
+
+`nav/.venv` (matplotlib/pytest/numpy, used by everything else in this file) is untouched and still works independently.
+
+**Aside, unrelated to pybullet but worth knowing**: mid-session, `brew install gh` triggered a Homebrew auto-update that removed the `python@3.14` formula `nav/.venv`'s symlinks point at, breaking that venv. Reinstalling `brew install python@3.14` fixed it without needing to recreate the venv. If `.venv/bin/python` ever comes up broken again after a `brew` operation, that's the likely cause and fix.
+
 ## Picking this back up
 
-Next task: **VFH (Vector Field Histogram) obstacle avoidance** — the last item in the build order, called out as a stretch goal. Before writing it, need to clarify:
-- What's the obstacle input — a simulated/fake range-sensor sweep for now (since no hardware sensor integration has happened yet), or a specific sensor model (LIDAR scan, ultrasonic array, depth camera) to target?
-- Where does VFH plug in — does it override the lawnmower path during SEARCHING, override the visual-servo bearing during APPROACHING, or run as a general "steering correction" layer under any GPS/vision-driven target bearing?
-- Still pure Python/core-logic-first, ROS node deferred, per the established workflow?
-- Given it's explicitly a stretch goal: confirm this is still the priority, vs. considering the core build order (steps 1–5) complete and moving to ROS integration/hardware bring-up instead.
+**Status: presentation-ready, confirmed working live** by you on 2026-07-13 — multiple full runs (3 triggers in the final session alone), arrow-key movement, SPACE trigger, R reset, real dog model + bark sound, safe-stop-distance all working end to end with no crashes. This is the demo used for today's presentation.
 
-Everything above (this file, plus all 6 modules/tests/scripts) is checked into the working directory as-is, committed to git, and pushed to https://github.com/Mukund1608/PAWS_Nav (`main` branch); nothing needs to be redone to resume.
+**Deliberate scope decision (2026-07-13)**: discussed adding a camera/CV module and modeling different sensor types (the rover's real 3 sensors weren't specified to me, and the "pet sound" trigger is currently just a keyboard stand-in with no real sensor model behind it — see the conversation this session for the full reasoning). Decided **not** to build that out before today's presentation — SPACE-as-trigger stays as-is. This is a real gap between the demo and any real sensor pipeline, worth returning to explicitly before the *final* review (which was described as needing more than a quick demo).
+
+Open items, not blockers, whenever you want to revisit:
+- Which of the rover's 3 real sensors handles pet-detection, and modeling that sensor's actual behavior (bearing-only mic-array style, or camera/CV via the existing `visual_servo.py`, etc.) instead of the current omniscient-coordinates keyboard trigger.
+- Two small design questions noted in the section above: hide the pet until found (vs. visible from frame 1), and prevent-vs-fail-gracefully on invalid pet placement.
+- Whether to commit the demo track (`path_planning.py` + its tests + the sim scripts + the dog/bark assets + conda env setup instructions) to git — still uncommitted, working-directory only, by your earlier request.
+
+After that, the original build-order question still stands: **VFH (Vector Field Histogram) obstacle avoidance** was the last stretch-goal item — `path_planning.py`'s A* now covers the "find the best path around known static obstacles" need the demo wanted, but VFH proper (reactive, sensor-based, no global map) is still undone if you want it. Worth revisiting whether it's still wanted given A* is now doing the job, or whether the next real milestone is ROS integration/hardware bring-up instead.
+
+Everything in the "Where we are in the build order" section above (modules 1–5, i.e. gps_utils/lawnmower/bearing/heading_controller/mission_fsm/visual_servo) is committed and pushed to https://github.com/Mukund1608/PAWS_Nav (`main` branch). Everything in the "Demo track" section above is **uncommitted, working-directory only** — check with the user before committing or pushing any of it.

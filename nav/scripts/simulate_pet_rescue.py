@@ -1,0 +1,437 @@
+"""Interactive demo: a rover waits near a few trees until it "hears" a pet
+(you press SPACE), then plans the best path around the trees and
+autonomously drives to find it. In --live mode, use the arrow keys to move
+the pet to wherever you want before triggering -- the rover reads the
+pet's current position at trigger time, so moving it to different spots
+demonstrates the path planner adapting to different cases in one session.
+Press R at any time to fully reset (rover, pet, and mission state all back
+to their starting positions) without restarting the script.
+
+Drives the real paws_nav stack -- MissionFSM for INITIALIZING/SEARCHING/
+APPROACHING/COMFORTING, path_planning.plan_path (A*) for the route around
+the trees, heading_controller.compute_motor_commands for steering -- on a
+Husky rover model in PyBullet. The rover is moved kinematically each step
+from the controller output (not physics-driven wheel torques), same
+approach as the other sim scripts in this repo.
+
+The "pet sound" is simulated with macOS `say` (falls back to a print if
+unavailable) -- there's no real audio pipeline here, SPACE just stands in
+for whatever would trigger MissionEvent.TARGET_DETECTED for real (a mic
+array, a CV detection, etc).
+
+Requires the paws_sim3d conda env (pybullet has no macOS wheels on PyPI;
+see nav/CHECKPOINT.md):
+
+Live, interactive (arrow keys move the pet, SPACE triggers, R resets;
+mouse-drag/scroll still freely orbits the camera):
+
+    conda run -n paws_sim3d python scripts/simulate_pet_rescue.py --live
+
+Save a GIF instead (headless -- auto-triggers the sound after ~1s since
+there's no real keyboard in headless mode, using the pet's initial spawn
+position):
+
+    conda run -n paws_sim3d python scripts/simulate_pet_rescue.py --save scripts/pet_rescue_demo.gif
+"""
+
+import argparse
+import os
+import subprocess
+import sys
+
+import numpy as np
+import pybullet as p
+import pybullet_data
+
+NAV_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, NAV_DIR)
+sys.stdout.reconfigure(line_buffering=True)  # so prints show up immediately even when piped (e.g. through grep)
+
+from paws_nav.heading_controller import compute_motor_commands, wrap_to_180
+from paws_nav.mission_fsm import MissionEvent, MissionFSM, Target
+from paws_nav.path_planning import CircleObstacle, plan_path
+
+BOUNDS = ((0.0, 0.0), (32.0, 20.0))
+CELL_SIZE_M = 0.3
+INFLATION_M = 0.5  # ~Husky half-width + margin
+
+ROVER_START = (3.0, 10.0)
+
+TREES = [
+    CircleObstacle(center=(13.0, 6.0), radius_m=2.0),
+    CircleObstacle(center=(13.0, 14.0), radius_m=2.0),
+    CircleObstacle(center=(22.0, 10.0), radius_m=2.0),
+]
+PET_TREE_INDEX = 2  # the pet starts hiding behind TREES[2]
+INITIAL_PET_POS = (26.0, 10.0)  # on the far side of TREES[2] from ROVER_START; movable in --live
+PET_MOVE_SPEED_MPS = 4.0  # arrow-key move speed, in world (not camera-relative) ENU directions
+
+BASE_SPEED = 1.0
+KP = 1.5
+SIM_SPEED_MPS = 1.5
+TURN_RATE_DEG_PER_CMD = 25.0
+DT = 0.1
+WAYPOINT_TOLERANCE_M = 0.3
+SAFE_STOP_DISTANCE_M = 1.5  # how close the rover gets to the pet before stopping -- not on top of it
+
+HUSKY_SPAWN_Z = 0.15
+TRAIL_MARKER_EVERY_N_STEPS = 8
+
+# Dog model: raw OBJ vertex extents are (x=9.36, y=38.67, z=26.53) in its own
+# unit system, Z-up (authored in 3ds Max, which matches pybullet's Z-up
+# world -- no axis remapping needed). Scaled to ~1.2m nose-to-tail --
+# noticeably bigger than a real Cattle Dog (true life-size would be ~0.7m)
+# but comparable to the Husky's own footprint, so it stays legible from the
+# default zoomed-out camera instead of blending into the checkered ground.
+DOG_OBJ_PATH = os.path.join(NAV_DIR, "13463_Australian_Cattle_Dog_v3.obj")
+DOG_MODEL_SCALE = 1.2 / 38.6728
+DOG_BARK_MP3 = os.path.join(NAV_DIR, "dragon-studio-free-dog-bark-419014.mp3")
+PET_GROUND_Z = 0.05  # small clearance so the mesh doesn't z-fight the ground plane
+AUTO_TRIGGER_AFTER_STEPS = 20  # headless (--save) mode only; --live waits for SPACE
+
+# Starting camera view for --live (you can freely orbit/pan/zoom with the
+# mouse afterward -- this is only the initial framing). Lower pitch than a
+# top-down map view, for a more head-on/eye-level feel.
+CAMERA_TARGET = [14.0, 10.0, 0.0]
+CAMERA_DISTANCE = 26.0
+CAMERA_YAW = -40.0
+CAMERA_PITCH = -20.0
+
+# World position for the on-screen status text -- picked (empirically, by
+# rendering a marker there and checking the frame) to land near the bottom
+# of the initial camera view, clear of the rover/trees/pet.
+STATUS_TEXT_POS = [2.0, 2.0, 0.5]
+FAIL_MESSAGE_POS = [2.0, 2.0, 1.2]
+FAIL_MESSAGE_DURATION_STEPS = 30  # ~3s at DT=0.1
+
+SPACEBAR = 32
+RESET_KEY = ord("r")
+
+
+def enu_bearing_deg(delta_east, delta_north):
+    """Compass bearing (0=N, 90=E) of an ENU displacement -- same
+    ENU-native convention used by the other sim scripts.
+    """
+    return np.degrees(np.arctan2(delta_east, delta_north)) % 360.0
+
+
+def play_pet_sound():
+    try:
+        subprocess.Popen(["afplay", DOG_BARK_MP3])
+    except (FileNotFoundError, OSError):
+        pass
+    print("*** WOOF WOOF *** (pet sound triggered)")
+
+
+class PetRescueSim:
+    def __init__(self):
+        self.pos = np.array(ROVER_START, dtype=float)
+        self.heading_deg = 0.0
+        self.fsm = MissionFSM()
+        self.fsm.handle_event(MissionEvent.INIT_COMPLETE)  # -> SEARCHING
+        self.path = None
+        self.goal = None
+        self.wp_idx = 1
+        self.done = False
+
+    def trigger_pet_sound(self, pet_pos):
+        """Attempt to plan a path to `pet_pos` and start approaching.
+
+        Returns (True, None) on success. Returns (False, message) -- and
+        leaves the FSM in SEARCHING -- if `pet_pos` is unreachable, e.g.
+        moved inside a tree or outside the bounds, so a live user can just
+        move it somewhere valid and press SPACE again. The message is for
+        on-screen display (run_live), since a live user watching the
+        PyBullet window never sees stdout.
+        """
+        if self.fsm.state.name != "SEARCHING":
+            return False, None
+
+        try:
+            path = plan_path(tuple(self.pos), tuple(pet_pos), BOUNDS, CELL_SIZE_M, TREES, INFLATION_M)
+        except ValueError:
+            return False, "Can't reach the pet from there -- move it and try again"
+
+        play_pet_sound()
+        self.fsm.handle_event(MissionEvent.TARGET_DETECTED, target=Target(label="pet", confidence=1.0))
+        self.path = path
+        self.goal = np.array(pet_pos, dtype=float)
+        self.wp_idx = 1
+        if len(self.path) > 1:
+            self.heading_deg = enu_bearing_deg(*(self.path[1] - self.path[0]))
+        return True, None
+
+    def step(self):
+        if self.fsm.state.name != "APPROACHING" or self.done:
+            return
+
+        # Check against the true goal every step, not just once we happen
+        # to be chasing the final waypoint -- A*'s simplified path often
+        # bunches its last couple of waypoints close together near the
+        # goal, so by the time wp_idx reaches the last index the rover can
+        # already be well inside the safe-stop radius. Checking the actual
+        # goal distance directly avoids stopping right on top of the pet.
+        if np.linalg.norm(self.goal - self.pos) <= SAFE_STOP_DISTANCE_M:
+            self.fsm.handle_event(MissionEvent.TARGET_REACHED)  # -> COMFORTING
+            self.done = True
+            return
+
+        target_wp = self.path[self.wp_idx]
+        delta = target_wp - self.pos
+        if np.linalg.norm(delta) <= WAYPOINT_TOLERANCE_M and self.wp_idx < len(self.path) - 1:
+            self.wp_idx += 1
+            target_wp = self.path[self.wp_idx]
+            delta = target_wp - self.pos
+
+        target_bearing = enu_bearing_deg(delta[0], delta[1])
+        left, right = compute_motor_commands(self.heading_deg, target_bearing, BASE_SPEED, KP)
+        self.heading_deg = wrap_to_180(self.heading_deg + (right - left) * TURN_RATE_DEG_PER_CMD)
+        heading_rad = np.radians(self.heading_deg)
+        step_vec = SIM_SPEED_MPS * DT * np.array([np.sin(heading_rad), np.cos(heading_rad)])
+        self.pos = self.pos + step_vec
+
+
+def build_world():
+    p.setAdditionalSearchPath(pybullet_data.getDataPath())
+    p.loadURDF("plane.urdf")
+
+    for i, tree in enumerate(TREES):
+        is_pet_tree = i == PET_TREE_INDEX
+        trunk_col = p.createCollisionShape(p.GEOM_CYLINDER, radius=0.3, height=2.0)
+        trunk_vis = p.createVisualShape(p.GEOM_CYLINDER, radius=0.3, length=2.0, rgbaColor=[0.4, 0.26, 0.13, 1.0])
+        p.createMultiBody(
+            baseMass=0, baseCollisionShapeIndex=trunk_col, baseVisualShapeIndex=trunk_vis,
+            basePosition=[tree.center[0], tree.center[1], 1.0],
+        )
+        canopy_color = [0.1, 0.55, 0.15, 0.9] if not is_pet_tree else [0.15, 0.5, 0.2, 0.9]
+        canopy_vis = p.createVisualShape(p.GEOM_SPHERE, radius=tree.radius_m, rgbaColor=canopy_color)
+        p.createMultiBody(
+            baseMass=0, baseVisualShapeIndex=canopy_vis,
+            basePosition=[tree.center[0], tree.center[1], 2.0 + tree.radius_m * 0.5],
+        )
+
+    # Static body (mass=0) -- position is set directly each frame from
+    # arrow-key input in run_live, not driven by physics/collision. No
+    # collision shape either, same as the sphere placeholder it replaced --
+    # visual-only, position tracked in Python, not physics.
+    pet_vis = p.createVisualShape(p.GEOM_MESH, fileName=DOG_OBJ_PATH, meshScale=[DOG_MODEL_SCALE] * 3)
+    pet_id = p.createMultiBody(
+        baseMass=0, baseVisualShapeIndex=pet_vis,
+        basePosition=[INITIAL_PET_POS[0], INITIAL_PET_POS[1], PET_GROUND_Z],
+    )
+
+    husky = p.loadURDF("husky/husky.urdf", basePosition=[ROVER_START[0], ROVER_START[1], HUSKY_SPAWN_Z])
+    return husky, pet_id
+
+
+def set_pet_pose(pet_id, pos):
+    p.resetBasePositionAndOrientation(pet_id, [pos[0], pos[1], PET_GROUND_Z], [0, 0, 0, 1])
+
+
+def draw_planned_path(path):
+    marker_vis = p.createVisualShape(p.GEOM_CYLINDER, radius=0.08, length=0.05, rgbaColor=[1.0, 0.8, 0.0, 0.8])
+    return [
+        p.createMultiBody(baseMass=0, baseVisualShapeIndex=marker_vis, basePosition=[e, n, 0.03])
+        for e, n in path
+    ]
+
+
+def drop_trail_marker(pos):
+    marker_vis = p.createVisualShape(p.GEOM_SPHERE, radius=0.06, rgbaColor=[0.1, 0.3, 0.9, 0.9])
+    return p.createMultiBody(baseMass=0, baseVisualShapeIndex=marker_vis, basePosition=[pos[0], pos[1], 0.1])
+
+
+def set_husky_pose(husky, pos, heading_deg):
+    heading_rad = np.radians(heading_deg)
+    forward = np.array([np.sin(heading_rad), np.cos(heading_rad)])
+    yaw = np.arctan2(forward[1], forward[0])
+    quat = p.getQuaternionFromEuler([0, 0, yaw])
+    p.resetBasePositionAndOrientation(husky, [pos[0], pos[1], HUSKY_SPAWN_Z], quat)
+
+
+def _status_label(state_name):
+    return {
+        "SEARCHING": "SEARCHING -- arrows move the pet, SPACE triggers, R resets",
+        "APPROACHING": "APPROACHING pet -- R resets",
+        "COMFORTING": "FOUND THE PET! -- press R to reset and try another spot",
+    }.get(state_name, state_name)
+
+
+def run_live(sim, husky, pet_id):
+    import time
+
+    p.resetDebugVisualizerCamera(
+        cameraDistance=CAMERA_DISTANCE, cameraYaw=CAMERA_YAW, cameraPitch=CAMERA_PITCH,
+        cameraTargetPosition=CAMERA_TARGET,
+    )
+    status_text_id = p.addUserDebugText(
+        _status_label(sim.fsm.state.name), STATUS_TEXT_POS, textColorRGB=[1, 1, 1], textSize=1.5,
+    )
+    pet_pos = np.array(INITIAL_PET_POS, dtype=float)
+    marker_ids = []
+    path_drawn = False
+    step_i = 0
+    fail_message_id = None
+    fail_message_expire_step = -1
+
+    print("Live window running.")
+    print("  - Arrow keys move the pet (dog model) while SEARCHING.")
+    print("  - SPACE triggers the pet sound and starts the search.")
+    print("  - R resets everything (rover, pet, mission state) at any time.")
+    print("  - Ctrl+C to exit.")
+    # Manual rising-edge detection off KEY_IS_DOWN instead of trusting
+    # p.KEY_WAS_TRIGGERED -- on this machine WAS_TRIGGERED appears to fire
+    # on more than one frame per physical press (likely OS key-repeat
+    # feeding back into pybullet's event queue), which made a reset
+    # re-fire on the very next frame and silently undo a SPACE trigger.
+    # KEY_IS_DOWN + our own previous-frame tracking is what the arrow-key
+    # movement already relies on and is known to behave correctly here.
+    reset_was_down = False
+    space_was_down = False
+
+    try:
+        while p.isConnected():
+            events = p.getKeyboardEvents()
+
+            reset_down = bool(events.get(RESET_KEY, 0) & p.KEY_IS_DOWN)
+            if reset_down and not reset_was_down:
+                for m in marker_ids:
+                    p.removeBody(m)
+                marker_ids = []
+                path_drawn = False
+                sim = PetRescueSim()
+                pet_pos = np.array(INITIAL_PET_POS, dtype=float)
+                set_pet_pose(pet_id, pet_pos)
+                set_husky_pose(husky, sim.pos, sim.heading_deg)
+                if fail_message_id is not None:
+                    p.removeUserDebugItem(fail_message_id)
+                    fail_message_id = None
+            reset_was_down = reset_down
+
+            if sim.fsm.state.name == "SEARCHING":
+                move = np.zeros(2)
+                if events.get(p.B3G_UP_ARROW, 0) & p.KEY_IS_DOWN:
+                    move[1] += 1
+                if events.get(p.B3G_DOWN_ARROW, 0) & p.KEY_IS_DOWN:
+                    move[1] -= 1
+                if events.get(p.B3G_RIGHT_ARROW, 0) & p.KEY_IS_DOWN:
+                    move[0] += 1
+                if events.get(p.B3G_LEFT_ARROW, 0) & p.KEY_IS_DOWN:
+                    move[0] -= 1
+                if np.any(move):
+                    pet_pos = pet_pos + move * PET_MOVE_SPEED_MPS * DT
+                    pet_pos = np.clip(pet_pos, BOUNDS[0], BOUNDS[1])
+                    set_pet_pose(pet_id, pet_pos)
+
+                space_down = bool(events.get(SPACEBAR, 0) & p.KEY_IS_DOWN)
+                if space_down and not space_was_down:
+                    ok, message = sim.trigger_pet_sound(pet_pos)
+                    if not ok and message:
+                        if fail_message_id is not None:
+                            p.removeUserDebugItem(fail_message_id)
+                        fail_message_id = p.addUserDebugText(
+                            message, FAIL_MESSAGE_POS, textColorRGB=[1, 0.2, 0.2], textSize=1.5,
+                        )
+                        fail_message_expire_step = step_i + FAIL_MESSAGE_DURATION_STEPS
+                space_was_down = space_down
+            else:
+                space_was_down = False
+
+            if fail_message_id is not None and step_i >= fail_message_expire_step:
+                p.removeUserDebugItem(fail_message_id)
+                fail_message_id = None
+
+            if sim.fsm.state.name == "APPROACHING" and not path_drawn:
+                marker_ids.extend(draw_planned_path(sim.path))
+                path_drawn = True
+
+            sim.step()
+            set_husky_pose(husky, sim.pos, sim.heading_deg)
+            if sim.fsm.state.name == "APPROACHING" and step_i % TRAIL_MARKER_EVERY_N_STEPS == 0:
+                marker_ids.append(drop_trail_marker(sim.pos))
+
+            p.removeUserDebugItem(status_text_id)
+            status_text_id = p.addUserDebugText(
+                _status_label(sim.fsm.state.name), STATUS_TEXT_POS, textColorRGB=[1, 1, 1], textSize=1.5,
+            )
+
+            p.stepSimulation()
+            time.sleep(DT)
+            step_i += 1
+    except KeyboardInterrupt:
+        pass
+    except p.error:
+        # Window was closed by the user -- not a real failure, just the
+        # signal to stop the loop instead of crashing with a traceback.
+        pass
+
+
+def run_headless_to_gif(sim, husky, pet_id, save_path, max_steps):
+    view_matrix = p.computeViewMatrixFromYawPitchRoll(
+        cameraTargetPosition=CAMERA_TARGET, distance=CAMERA_DISTANCE, yaw=CAMERA_YAW, pitch=CAMERA_PITCH,
+        roll=0, upAxisIndex=2,
+    )
+    width, height = 960, 540
+    proj_matrix = p.computeProjectionMatrixFOV(fov=55, aspect=width / height, nearVal=0.1, farVal=100.0)
+
+    def capture():
+        _, _, rgb, _, _ = p.getCameraImage(
+            width, height, viewMatrix=view_matrix, projectionMatrix=proj_matrix, renderer=p.ER_TINY_RENDERER,
+        )
+        return np.reshape(rgb, (height, width, 4))[:, :, :3]
+
+    frames = []
+    path_drawn = False
+
+    for i in range(max_steps):
+        if sim.fsm.state.name == "SEARCHING" and i == AUTO_TRIGGER_AFTER_STEPS:
+            sim.trigger_pet_sound(INITIAL_PET_POS)
+
+        if sim.fsm.state.name == "APPROACHING" and not path_drawn:
+            draw_planned_path(sim.path)
+            path_drawn = True
+
+        sim.step()
+        set_husky_pose(husky, sim.pos, sim.heading_deg)
+        if sim.fsm.state.name == "APPROACHING" and i % TRAIL_MARKER_EVERY_N_STEPS == 0:
+            drop_trail_marker(sim.pos)
+
+        frames.append(capture())
+
+        if sim.done:
+            for _ in range(15):
+                frames.append(capture())
+            break
+
+    print(f"Final FSM state: {sim.fsm.state.name}, pos: {sim.pos}")
+
+    from PIL import Image
+    images = [Image.fromarray(f, mode="RGB") for f in frames]
+    images[0].save(save_path, save_all=True, append_images=images[1:], duration=40, loop=0)
+    print(f"Saved animation to {save_path}")
+
+
+def run(save_path=None, live=False, max_steps=1500):
+    p.connect(p.GUI if live else p.DIRECT)
+    p.setGravity(0, 0, -9.8)
+
+    sim = PetRescueSim()
+    husky, pet_id = build_world()
+
+    if live:
+        run_live(sim, husky, pet_id)
+    else:
+        run_headless_to_gif(sim, husky, pet_id, save_path, max_steps)
+
+    if p.isConnected():
+        p.disconnect()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live", action="store_true", help="open a live GUI window instead of rendering headless")
+    parser.add_argument("--save", metavar="PATH", help="save animation to PATH (e.g. a .gif)")
+    args = parser.parse_args()
+    if not args.live and not args.save:
+        parser.error("pass --live for a GUI window or --save PATH to render a GIF")
+    run(save_path=args.save, live=args.live)
