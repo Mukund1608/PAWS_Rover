@@ -190,7 +190,8 @@ Everything built so far (the pet-rescue demo) was scoped for a single weekly pre
 - **Larger environment** than the current 32×20m.
 - **Both the rover and the pet move around the environment** — currently only the rover moves; the pet is static (user-repositioned via arrow keys, not autonomous). For MDR the pet needs its own independent movement/wandering behavior.
 - **A satellite/GPS-style overhead view** of the mission, in addition to the 3rd-person and onboard camera views already built. Not started — no top-down "map" rendering exists yet.
-- **Integration with an existing "automation and mapping pipeline"** that the user says is already built and working elsewhere (outside this `nav/` codebase, presumably by a teammate or in another part of the project). **This is a real unknown as of this note** — I don't yet know what language/framework it's in, what it takes as input, what it produces as output, or how it's meant to be invoked. Needs a real answer before it can be scoped or estimated, let alone integrated.
+- ~~Integration with an existing "automation and mapping pipeline"~~ — **resolved, was a wording mix-up**: this referred to the current demo's own search→detect→approach flow (already built), not a separate external system. No unknown integration surface here after all.
+- **A teammate is separately building a real, picture-based detection pipeline** that will eventually plug into this codebase's movement/navigation logic. Not built yet, not this codebase's responsibility to build — but the navigation code should expose a clean interface for it to plug into later (see plan below).
 
 **Explicit long-term intent, stated by the user:** the simulation should be built so that once it's all working correctly, it can be connected to the *actual* rover fairly easily once that's fully built — i.e., the sim isn't just a presentation prop, it's meant to validate logic that transfers to real hardware. This matches the project's existing "pure Python core logic first, hardware/ROS glue deferred" philosophy — the answer is to keep detection/steering/mission logic in plain Python modules (like the rest of `paws_nav/`) that don't know or care whether their inputs come from PyBullet's simulated camera or a real Pi Camera + Hailo accelerator, so swapping the input source later doesn't require rewriting the logic itself.
 
@@ -205,10 +206,21 @@ Everything built so far (the pet-rescue demo) was scoped for a single weekly pre
 | Real (simulated) detection pipeline + camera-based maneuvering | Not started | High — the core missing piece; needs simulated bounding boxes, a confidence-fusion model, and VFH-based steering |
 | Satellite/GPS overhead view | Not started | Medium |
 | Integration with the existing automation/mapping pipeline | Unknown | **Unknown — blocked on details from the user/teammate** |
-| Mission input (photo + last known location + search area) | Not started | Low-medium, pending clarification on what "photo" needs to actually do in simulation (real image matching vs. a symbolic label) |
+| Mission input (photo + last known location + search area) | Not started — photo will be consumed by the teammate's real detection pipeline once it exists, not by anything in this codebase directly | Low-medium |
 | After-finding process (feed, report, return) | Explicitly deferred by the user | Not estimated yet |
 
 Bottom line: the current demo is a reasonable foundation (FSM, path planning, heading control, environment/camera rendering are all real and reusable) but the MDR's defining capability — actual detection-driven autonomous search — doesn't exist yet. That's the long pole.
+
+### Build plan for detection: simulated now, swappable for the real thing later
+
+Since a teammate's real (picture-based) detection pipeline is coming but isn't ready yet, the plan is to build a **simulated stand-in with the exact same interface shape** the real one will eventually use, so swapping one for the other later doesn't touch the navigation/steering code at all:
+
+1. Define (or reuse/extend) a clean detector boundary: something like `detect_animals(camera_image) -> list[Detection]`, where `Detection` is the dataclass already defined in `visual_servo.py` (label, confidence, bounding box). The real pipeline just needs to conform to this same signature/return type when it's ready.
+2. Build the simulated version now: derive fake-but-realistic bounding boxes + confidence scores from the simulation's own ground-truth object positions (projected into the onboard camera's view), instead of the demo's current instant "here are the exact coordinates" trigger.
+3. Wire `visual_servo.py` / VFH steering to consume these `Detection` objects for real camera-based maneuvering, replacing the straight-line-to-known-coordinates approach used in last week's demo.
+4. Everything downstream (FSM transitions, path planning, heading control) stays untouched — they already consume the confidence/target abstraction, not raw sensor data.
+
+This is the recommended first build target, since it's the piece everything else (autonomous search, satellite view context, MDR's core "how does the rover actually find the dog" story) depends on.
 
 ## Picking this back up
 
