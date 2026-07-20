@@ -7,6 +7,12 @@ demonstrates the path planner adapting to different cases in one session.
 Press R at any time to fully reset (rover, pet, and mission state all back
 to their starting positions) without restarting the script.
 
+The camera is keyboard-controlled (WASD to orbit/tilt, Z/X to zoom) and
+automatically tracks the rover's position, rather than relying on
+mouse/trackpad drag -- this replaces the native mouse-orbit control (the
+script re-asserts its own tracked camera pose every frame, so mouse drags
+get overridden), by request since mouse/trackpad control wasn't reliable.
+
 Drives the real paws_nav stack -- MissionFSM for INITIALIZING/SEARCHING/
 APPROACHING/COMFORTING, path_planning.plan_path (A*) for the route around
 the trees, heading_controller.compute_motor_commands for steering -- on a
@@ -22,8 +28,8 @@ array, a CV detection, etc).
 Requires the paws_sim3d conda env (pybullet has no macOS wheels on PyPI;
 see nav/CHECKPOINT.md):
 
-Live, interactive (arrow keys move the pet, SPACE triggers, R resets;
-mouse-drag/scroll still freely orbits the camera):
+Live, interactive (arrow keys move the pet, SPACE triggers, R resets,
+WASD/Z/X control the camera):
 
     conda run -n paws_sim3d python scripts/simulate_pet_rescue.py --live
 
@@ -68,10 +74,19 @@ PET_MOVE_SPEED_MPS = 4.0  # arrow-key move speed, in world (not camera-relative)
 
 BASE_SPEED = 1.0
 KP = 1.5
-SIM_SPEED_MPS = 1.5
+# No exact top-speed spec for the UGV02 platform was in the PDR pages
+# reviewed -- this is a deliberately faster placeholder (~2.7x the original
+# 1.5 m/s), not a measured/sourced number. Replace with the real spec if
+# it's found.
+SIM_SPEED_MPS = 4.0
 TURN_RATE_DEG_PER_CMD = 25.0
 DT = 0.1
-WAYPOINT_TOLERANCE_M = 0.3
+# Must stay comfortably larger than one step's travel distance
+# (SIM_SPEED_MPS * DT = 0.4m) -- otherwise the rover can overshoot a
+# waypoint in a single step without ever registering as "close enough",
+# and circles it forever. This bit us once already at the old 1.5 m/s
+# speed's tighter tolerance; scaled up here to match the faster speed.
+WAYPOINT_TOLERANCE_M = 0.6
 SAFE_STOP_DISTANCE_M = 1.5  # how close the rover gets to the pet before stopping -- not on top of it
 
 HUSKY_SPAWN_Z = 0.15
@@ -89,13 +104,60 @@ DOG_BARK_MP3 = os.path.join(NAV_DIR, "dragon-studio-free-dog-bark-419014.mp3")
 PET_GROUND_Z = 0.05  # small clearance so the mesh doesn't z-fight the ground plane
 AUTO_TRIGGER_AFTER_STEPS = 20  # headless (--save) mode only; --live waits for SPACE
 
-# Starting camera view for --live (you can freely orbit/pan/zoom with the
-# mouse afterward -- this is only the initial framing). Lower pitch than a
-# top-down map view, for a more head-on/eye-level feel.
+# Starting camera pose for --live. Lower pitch than a top-down map view,
+# for a more head-on/eye-level feel. In --live, the camera target tracks
+# the rover's live position every frame (see run_live) rather than staying
+# fixed at CAMERA_TARGET -- CAMERA_TARGET is only used for the headless
+# GIF renderer, which has no rover-following camera.
 CAMERA_TARGET = [14.0, 10.0, 0.0]
 CAMERA_DISTANCE = 26.0
 CAMERA_YAW = -40.0
 CAMERA_PITCH = -20.0
+
+# Keyboard camera controls (--live only): WASD orbits/tilts, Z/X zooms.
+# Chosen instead of mouse-drag/scroll, which wasn't reliable/pleasant to use.
+CAMERA_YAW_SPEED_DEG_PER_SEC = 60.0
+CAMERA_PITCH_SPEED_DEG_PER_SEC = 40.0
+CAMERA_ZOOM_SPEED_MPS = 10.0
+CAMERA_PITCH_MIN = -85.0  # near-vertical top-down
+CAMERA_PITCH_MAX = -5.0  # near-horizontal, head-on
+CAMERA_DISTANCE_MIN = 3.0
+CAMERA_DISTANCE_MAX = 40.0
+CAMERA_LOOK_AT_Z = 0.3  # look slightly above ground level, not exactly at it
+
+# Onboard rover camera: a second live feed rendered from the rover's own
+# position/heading (not PyBullet's debug visualizer camera -- a separate
+# p.getCameraImage() call each frame), shown in its own OpenCV window
+# alongside the main 3D view. Mounted slightly forward and above the
+# rover's body origin so it isn't looking through its own mesh.
+ONBOARD_CAM_WIDTH = 424
+ONBOARD_CAM_HEIGHT = 240
+ONBOARD_CAM_FOV_DEG = 70.0
+ONBOARD_CAM_NEAR = 0.05
+ONBOARD_CAM_FAR = 50.0
+ONBOARD_CAM_HEIGHT_ABOVE_BASE = 0.35
+ONBOARD_CAM_FORWARD_OFFSET_M = 0.35
+ONBOARD_CAM_WINDOW_NAME = "Rover Onboard Camera"
+
+KEY_W = ord("w")
+KEY_A = ord("a")
+KEY_S = ord("s")
+KEY_D = ord("d")
+KEY_ZOOM_IN = ord("z")
+KEY_ZOOM_OUT = ord("x")
+
+# Onboard camera pan/tilt controls (--live only): I/K tilt up/down, J/L pan
+# left/right, independent of the rover's own heading -- lets you look
+# around from the rover's camera without turning the whole rover.
+KEY_ONBOARD_TILT_UP = ord("i")
+KEY_ONBOARD_TILT_DOWN = ord("k")
+KEY_ONBOARD_PAN_LEFT = ord("j")
+KEY_ONBOARD_PAN_RIGHT = ord("l")
+ONBOARD_PAN_SPEED_DEG_PER_SEC = 60.0
+ONBOARD_TILT_SPEED_DEG_PER_SEC = 45.0
+ONBOARD_PAN_MAX_DEG = 90.0  # +/- swivel range from straight ahead
+ONBOARD_TILT_MIN_DEG = -45.0  # down
+ONBOARD_TILT_MAX_DEG = 45.0  # up
 
 # World position for the on-screen status text -- picked (empirically, by
 # rendering a marker there and checking the frame) to land near the bottom
@@ -228,6 +290,41 @@ def set_pet_pose(pet_id, pos):
     p.resetBasePositionAndOrientation(pet_id, [pos[0], pos[1], PET_GROUND_Z], [0, 0, 0, 1])
 
 
+def render_onboard_camera(rover_pos, heading_deg, pan_deg=0.0, tilt_deg=0.0):
+    """Render one frame from the rover's own onboard camera position. The
+    camera mount stays fixed to the rover's body (forward-offset from its
+    center), but `pan_deg`/`tilt_deg` swivel the look direction relative to
+    the rover's heading -- independent of which way the rover is driving,
+    like panning/tilting a camera on a mount rather than turning the rover
+    itself. Returns a BGR uint8 array (OpenCV's expected channel order).
+    """
+    heading_rad = np.radians(heading_deg)
+    forward = np.array([np.sin(heading_rad), np.cos(heading_rad), 0.0])
+    eye = np.array([rover_pos[0], rover_pos[1], HUSKY_SPAWN_Z + ONBOARD_CAM_HEIGHT_ABOVE_BASE])
+    eye = eye + forward * ONBOARD_CAM_FORWARD_OFFSET_M
+
+    look_yaw_rad = heading_rad + np.radians(pan_deg)
+    tilt_rad = np.radians(tilt_deg)
+    look_dir = np.array([
+        np.sin(look_yaw_rad) * np.cos(tilt_rad),
+        np.cos(look_yaw_rad) * np.cos(tilt_rad),
+        np.sin(tilt_rad),
+    ])
+    target = eye + look_dir * 5.0
+
+    view_matrix = p.computeViewMatrix(cameraEyePosition=eye, cameraTargetPosition=target, cameraUpVector=[0, 0, 1])
+    proj_matrix = p.computeProjectionMatrixFOV(
+        fov=ONBOARD_CAM_FOV_DEG, aspect=ONBOARD_CAM_WIDTH / ONBOARD_CAM_HEIGHT,
+        nearVal=ONBOARD_CAM_NEAR, farVal=ONBOARD_CAM_FAR,
+    )
+    _, _, rgb, _, _ = p.getCameraImage(
+        ONBOARD_CAM_WIDTH, ONBOARD_CAM_HEIGHT, viewMatrix=view_matrix, projectionMatrix=proj_matrix,
+        renderer=p.ER_BULLET_HARDWARE_OPENGL,
+    )
+    rgb = np.reshape(rgb, (ONBOARD_CAM_HEIGHT, ONBOARD_CAM_WIDTH, 4))[:, :, :3].astype(np.uint8)
+    return rgb[:, :, ::-1]  # RGB -> BGR for cv2
+
+
 def draw_planned_path(path):
     marker_vis = p.createVisualShape(p.GEOM_CYLINDER, radius=0.08, length=0.05, rgbaColor=[1.0, 0.8, 0.0, 0.8])
     return [
@@ -251,19 +348,32 @@ def set_husky_pose(husky, pos, heading_deg):
 
 def _status_label(state_name):
     return {
-        "SEARCHING": "SEARCHING -- arrows move the pet, SPACE triggers, R resets",
-        "APPROACHING": "APPROACHING pet -- R resets",
-        "COMFORTING": "FOUND THE PET! -- press R to reset and try another spot",
+        "SEARCHING": "SEARCHING -- arrows move pet, SPACE triggers, R resets, WASD/Z/X/IJKL camera",
+        "APPROACHING": "APPROACHING pet -- R resets, WASD/Z/X/IJKL camera",
+        "COMFORTING": "FOUND THE PET! -- R to reset, WASD/Z/X/IJKL camera",
     }.get(state_name, state_name)
 
 
 def run_live(sim, husky, pet_id):
     import time
 
-    p.resetDebugVisualizerCamera(
-        cameraDistance=CAMERA_DISTANCE, cameraYaw=CAMERA_YAW, cameraPitch=CAMERA_PITCH,
-        cameraTargetPosition=CAMERA_TARGET,
-    )
+    import cv2
+
+    cv2.namedWindow(ONBOARD_CAM_WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+
+    camera_yaw = CAMERA_YAW
+    camera_pitch = CAMERA_PITCH
+    camera_distance = CAMERA_DISTANCE
+    onboard_pan_deg = 0.0
+    onboard_tilt_deg = 0.0
+
+    def apply_camera():
+        p.resetDebugVisualizerCamera(
+            cameraDistance=camera_distance, cameraYaw=camera_yaw, cameraPitch=camera_pitch,
+            cameraTargetPosition=[sim.pos[0], sim.pos[1], CAMERA_LOOK_AT_Z],
+        )
+
+    apply_camera()
     status_text_id = p.addUserDebugText(
         _status_label(sim.fsm.state.name), STATUS_TEXT_POS, textColorRGB=[1, 1, 1], textSize=1.5,
     )
@@ -278,6 +388,9 @@ def run_live(sim, husky, pet_id):
     print("  - Arrow keys move the pet (dog model) while SEARCHING.")
     print("  - SPACE triggers the pet sound and starts the search.")
     print("  - R resets everything (rover, pet, mission state) at any time.")
+    print("  - WASD orbits/tilts the 3rd-person camera, Z/X zooms in/out (tracks the rover).")
+    print(f"  - '{ONBOARD_CAM_WINDOW_NAME}' window shows the rover's onboard camera feed.")
+    print("  - IJKL pans/tilts the onboard camera itself, independent of the rover's heading.")
     print("  - Ctrl+C to exit.")
     # Manual rising-edge detection off KEY_IS_DOWN instead of trusting
     # p.KEY_WAS_TRIGGERED -- on this machine WAS_TRIGGERED appears to fire
@@ -292,6 +405,28 @@ def run_live(sim, husky, pet_id):
     try:
         while p.isConnected():
             events = p.getKeyboardEvents()
+
+            if events.get(KEY_A, 0) & p.KEY_IS_DOWN:
+                camera_yaw -= CAMERA_YAW_SPEED_DEG_PER_SEC * DT
+            if events.get(KEY_D, 0) & p.KEY_IS_DOWN:
+                camera_yaw += CAMERA_YAW_SPEED_DEG_PER_SEC * DT
+            if events.get(KEY_W, 0) & p.KEY_IS_DOWN:
+                camera_pitch = min(camera_pitch + CAMERA_PITCH_SPEED_DEG_PER_SEC * DT, CAMERA_PITCH_MAX)
+            if events.get(KEY_S, 0) & p.KEY_IS_DOWN:
+                camera_pitch = max(camera_pitch - CAMERA_PITCH_SPEED_DEG_PER_SEC * DT, CAMERA_PITCH_MIN)
+            if events.get(KEY_ZOOM_IN, 0) & p.KEY_IS_DOWN:
+                camera_distance = max(camera_distance - CAMERA_ZOOM_SPEED_MPS * DT, CAMERA_DISTANCE_MIN)
+            if events.get(KEY_ZOOM_OUT, 0) & p.KEY_IS_DOWN:
+                camera_distance = min(camera_distance + CAMERA_ZOOM_SPEED_MPS * DT, CAMERA_DISTANCE_MAX)
+
+            if events.get(KEY_ONBOARD_PAN_LEFT, 0) & p.KEY_IS_DOWN:
+                onboard_pan_deg = max(onboard_pan_deg - ONBOARD_PAN_SPEED_DEG_PER_SEC * DT, -ONBOARD_PAN_MAX_DEG)
+            if events.get(KEY_ONBOARD_PAN_RIGHT, 0) & p.KEY_IS_DOWN:
+                onboard_pan_deg = min(onboard_pan_deg + ONBOARD_PAN_SPEED_DEG_PER_SEC * DT, ONBOARD_PAN_MAX_DEG)
+            if events.get(KEY_ONBOARD_TILT_UP, 0) & p.KEY_IS_DOWN:
+                onboard_tilt_deg = min(onboard_tilt_deg + ONBOARD_TILT_SPEED_DEG_PER_SEC * DT, ONBOARD_TILT_MAX_DEG)
+            if events.get(KEY_ONBOARD_TILT_DOWN, 0) & p.KEY_IS_DOWN:
+                onboard_tilt_deg = max(onboard_tilt_deg - ONBOARD_TILT_SPEED_DEG_PER_SEC * DT, ONBOARD_TILT_MIN_DEG)
 
             reset_down = bool(events.get(RESET_KEY, 0) & p.KEY_IS_DOWN)
             if reset_down and not reset_was_down:
@@ -350,10 +485,18 @@ def run_live(sim, husky, pet_id):
             if sim.fsm.state.name == "APPROACHING" and step_i % TRAIL_MARKER_EVERY_N_STEPS == 0:
                 marker_ids.append(drop_trail_marker(sim.pos))
 
+            # Re-applied every frame (not just on camera_changed) since the
+            # look-at target tracks the rover's live position as it moves.
+            apply_camera()
+
             p.removeUserDebugItem(status_text_id)
             status_text_id = p.addUserDebugText(
                 _status_label(sim.fsm.state.name), STATUS_TEXT_POS, textColorRGB=[1, 1, 1], textSize=1.5,
             )
+
+            onboard_frame = render_onboard_camera(sim.pos, sim.heading_deg, onboard_pan_deg, onboard_tilt_deg)
+            cv2.imshow(ONBOARD_CAM_WINDOW_NAME, onboard_frame)
+            cv2.waitKey(1)
 
             p.stepSimulation()
             time.sleep(DT)
@@ -364,6 +507,8 @@ def run_live(sim, husky, pet_id):
         # Window was closed by the user -- not a real failure, just the
         # signal to stop the loop instead of crashing with a traceback.
         pass
+    finally:
+        cv2.destroyAllWindows()
 
 
 def run_headless_to_gif(sim, husky, pet_id, save_path, max_steps):
