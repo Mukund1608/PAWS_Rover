@@ -176,6 +176,40 @@ conda run -n paws_sim3d python scripts/simulate_pet_rescue.py --live
 
 **Aside, unrelated to pybullet but worth knowing**: mid-session, `brew install gh` triggered a Homebrew auto-update that removed the `python@3.14` formula `nav/.venv`'s symlinks point at, breaking that venv. Reinstalling `brew install python@3.14` fixed it without needing to recreate the venv. If `.venv/bin/python` ever comes up broken again after a `brew` operation, that's the likely cause and fix.
 
+## Mid-Year Design Review (MDR) target — what the simulation needs to become
+
+Everything built so far (the pet-rescue demo) was scoped for a single weekly presentation and is explicitly **not** the target for the Mid-Year Design Review. This section is the authoritative statement of what the MDR simulation needs to do, so it doesn't get lost or re-derived incorrectly later.
+
+**The workflow the simulation must support:**
+1. User provides three inputs to start a mission: a picture of the dog, its last known location, and a search area.
+2. Rover **autonomously** searches the area (no manual keypress-triggering of a pre-placed target the way the current demo works).
+3. Detection is driven by an actual (simulated) detection pipeline + camera — not an instant "here are the exact coordinates" handoff. The camera is used both to detect the animal and to maneuver toward it once detected (i.e., real vision-based steering, likely VFH, not a straight line to known coordinates).
+4. Once found: the "after finding" process (approach, feed, report, return) — user has explicitly deferred designing this in detail for now ("let's do the after finding process after, obviously"), so it's acknowledged as required but not yet scoped.
+
+**Other required changes from the current demo:**
+- **Larger environment** than the current 32×20m.
+- **Both the rover and the pet move around the environment** — currently only the rover moves; the pet is static (user-repositioned via arrow keys, not autonomous). For MDR the pet needs its own independent movement/wandering behavior.
+- **A satellite/GPS-style overhead view** of the mission, in addition to the 3rd-person and onboard camera views already built. Not started — no top-down "map" rendering exists yet.
+- **Integration with an existing "automation and mapping pipeline"** that the user says is already built and working elsewhere (outside this `nav/` codebase, presumably by a teammate or in another part of the project). **This is a real unknown as of this note** — I don't yet know what language/framework it's in, what it takes as input, what it produces as output, or how it's meant to be invoked. Needs a real answer before it can be scoped or estimated, let alone integrated.
+
+**Explicit long-term intent, stated by the user:** the simulation should be built so that once it's all working correctly, it can be connected to the *actual* rover fairly easily once that's fully built — i.e., the sim isn't just a presentation prop, it's meant to validate logic that transfers to real hardware. This matches the project's existing "pure Python core logic first, hardware/ROS glue deferred" philosophy — the answer is to keep detection/steering/mission logic in plain Python modules (like the rest of `paws_nav/`) that don't know or care whether their inputs come from PyBullet's simulated camera or a real Pi Camera + Hailo accelerator, so swapping the input source later doesn't require rewriting the logic itself.
+
+**Is PyBullet still the right tool for this?** Yes, no reason to switch: it's already free/cross-platform, capable of physics + camera rendering (used for both the onboard and this week's planned satellite view), and — critically — none of the actual navigation/detection/mission logic needs to know it's running inside PyBullet at all, since that logic lives in plain Python modules (`mission_fsm.py`, `path_planning.py`, `heading_controller.py`, `visual_servo.py`, and whatever detection module gets built) that PyBullet just calls into. That separation is exactly what makes the "connect to the real rover later" goal achievable — the simulation is a swappable front-end, not something the core logic is welded to.
+
+**Honest gap assessment against this target, as of this note:**
+| Requirement | Status | Rough effort |
+|---|---|---|
+| Larger environment | Not done | Trivial — constant changes |
+| Rover moves autonomously (no keypress trigger) | Partially — `lawnmower.py` search pattern already exists and is tested, just not wired into the live demo's control loop | Low-medium |
+| Pet moves autonomously | Not done — pet is currently static/user-controlled | Low-medium (needs a wander/movement behavior) |
+| Real (simulated) detection pipeline + camera-based maneuvering | Not started | High — the core missing piece; needs simulated bounding boxes, a confidence-fusion model, and VFH-based steering |
+| Satellite/GPS overhead view | Not started | Medium |
+| Integration with the existing automation/mapping pipeline | Unknown | **Unknown — blocked on details from the user/teammate** |
+| Mission input (photo + last known location + search area) | Not started | Low-medium, pending clarification on what "photo" needs to actually do in simulation (real image matching vs. a symbolic label) |
+| After-finding process (feed, report, return) | Explicitly deferred by the user | Not estimated yet |
+
+Bottom line: the current demo is a reasonable foundation (FSM, path planning, heading control, environment/camera rendering are all real and reusable) but the MDR's defining capability — actual detection-driven autonomous search — doesn't exist yet. That's the long pole.
+
 ## Picking this back up
 
 **Status: presentation-ready, confirmed working live** by you on 2026-07-13 — multiple full runs (3 triggers in the final session alone), arrow-key movement, SPACE trigger, R reset, real dog model + bark sound, safe-stop-distance all working end to end with no crashes. This is the demo used for today's presentation.
