@@ -1,12 +1,14 @@
-"""Interactive demo: a rover waits in a large field scattered with trees and
-rocks until it "hears" a pet (you press SPACE), then plans the best path
-around the obstacle field and autonomously drives to find it. In --live
-mode, use the arrow keys to move the pet to wherever you want before
-triggering -- the rover reads the pet's current position at trigger time,
-so moving it to different spots demonstrates the path planner adapting to
-different cases in one session. Press R at any time to fully reset (rover,
-pet, and mission state all back to their starting positions) without
-restarting the script.
+"""Interactive demo: a rover autonomously sweeps a large field scattered
+with trees and rocks (lawnmower.py's boustrophedon pattern, each leg routed
+around obstacles via path_planning.plan_path) until it "hears" a pet (you
+press SPACE at any point to interrupt the search early), then plans the
+best path to it and drives there. In --live mode, use the arrow keys to
+move the pet to wherever you want before triggering -- the rover reads the
+pet's current position at trigger time, so moving it to different spots
+demonstrates the path planner adapting to different cases in one session.
+Press R at any time to fully reset (rover, pet, and mission state all back
+to their starting positions, including a fresh search) without restarting
+the script.
 
 The camera is keyboard-controlled (WASD to orbit/tilt, Z/X to zoom) and
 automatically tracks the rover's position, rather than relying on
@@ -57,11 +59,23 @@ sys.path.insert(0, NAV_DIR)
 sys.stdout.reconfigure(line_buffering=True)  # so prints show up immediately even when piped (e.g. through grep)
 
 from paws_nav.heading_controller import compute_motor_commands, wrap_to_180
+from paws_nav.lawnmower import generate_lawnmower_path
 from paws_nav.mission_fsm import MissionEvent, MissionFSM, Target
 from paws_nav.path_planning import CircleObstacle, plan_path
 
+# BOUNDS is the full legal-movement world (matches the original larger
+# environment -- the pet can still be dragged anywhere in here via arrow
+# keys, and A* treats this as the space it's allowed to plan through).
+# SEARCH_AREA_BOUNDS is a smaller sub-region within it that the autonomous
+# lawnmower sweep and the obstacle field are confined to -- a full sweep
+# of the *entire* bigger world spent most of its time over empty grass far
+# from the trees/rocks/pet; this keeps that same bigger world (more grass
+# to explore, more room to drag the pet into) while keeping the forest and
+# the default sweep's amount of ground covered the same as the smaller
+# version that worked well.
 BOUNDS = ((0.0, 0.0), (80.0, 60.0))
-CELL_SIZE_M = 0.4  # coarser than the old 0.3m -- keeps the A* grid (~30k cells) fast at this larger scale
+SEARCH_AREA_BOUNDS = ((0.0, 0.0), (40.0, 30.0))
+CELL_SIZE_M = 0.4  # keeps the A* grid (~30k cells over the full BOUNDS) fast
 # ~Husky half-width + margin, but also needs to absorb how much the
 # proportional heading controller cuts corners near waypoints at this
 # speed -- 0.5m measured as low as -0.33m *actual* clearance to a tree's
@@ -70,19 +84,33 @@ CELL_SIZE_M = 0.4  # coarser than the old 0.3m -- keeps the A* grid (~30k cells)
 # clearance comfortably positive (~0.58m) across this obstacle field.
 INFLATION_M = 1.0
 
-ROVER_START = (5.0, 30.0)
-INITIAL_PET_POS = (70.0, 30.0)  # far side of the field; movable in --live
+# Rover spawns close to a corner of SEARCH_AREA_BOUNDS, deliberately -- the
+# first lawnmower waypoint naturally falls near the closest bbox corner, so
+# this keeps that initial "travel to the start of the sweep" leg down to a
+# few meters instead of a long trip before the real work (and the base
+# marker prop in build_world() sits right here too).
+ROVER_START = (3.0, 3.0)
+INITIAL_PET_POS = (34.0, 25.0)  # far corner of the search area, through the obstacle field; movable anywhere in BOUNDS in --live
+
+# Autonomous search: the rover sweeps SEARCH_AREA_BOUNDS (not the full,
+# bigger BOUNDS) with lawnmower.py's boustrophedon pattern instead of
+# idling until SPACE is pressed. Each lawnmower waypoint is a coverage
+# milestone, not a literal drivable route -- lawnmower.py ignores
+# obstacles by design (per its own docstring), so path_planning.plan_path
+# routes each leg between consecutive milestones around the actual
+# obstacle field.
+LAWNMOWER_SWATH_WIDTH_M = 8.0
 PET_MOVE_SPEED_MPS = 4.0  # arrow-key move speed, in world (not camera-relative) ENU directions
 
-# Procedurally generated obstacle field -- replaces the old fixed 3-tree
-# layout so there's enough real obstacle density to stress-test the path
-# planner. Fixed seed so the layout is reproducible run to run, not
-# different every launch.
+# Procedurally generated obstacle field, confined to SEARCH_AREA_BOUNDS
+# (not the full BOUNDS) so the forest stays compact and dense rather than
+# thinly spread across the whole bigger world. Fixed seed so the layout is
+# reproducible run to run, not different every launch.
 OBSTACLE_FIELD_SEED = 42
-START_CLEAR_RADIUS_M = 6.0  # no obstacles placed within this radius of ROVER_START / INITIAL_PET_POS
+START_CLEAR_RADIUS_M = 4.0  # no obstacles placed within this radius of ROVER_START / INITIAL_PET_POS
 
-NUM_TREES = 14
-TREE_RADIUS_RANGE_M = (1.5, 2.8)
+NUM_TREES = 8
+TREE_RADIUS_RANGE_M = (1.3, 2.3)
 TREE_MIN_GAP_M = 1.0  # spacing trees keep from everything else
 
 # Rocks are placed in tight clusters rather than scattered individually --
@@ -90,11 +118,11 @@ TREE_MIN_GAP_M = 1.0  # spacing trees keep from everything else
 # there was almost always a wide-open gap nearby. Clusters create genuine
 # close-quarters obstacle fields the planner has to route through gaps in
 # or go around entirely.
-NUM_ROCK_CLUSTERS = 6
-ROCKS_PER_CLUSTER = 7
-CLUSTER_SPREAD_RADIUS_M = 3.0  # rocks scattered within this radius of a cluster center
-CLUSTER_CENTER_MIN_GAP_M = 7.0  # keeps clusters visually/functionally distinct from each other
-ROCK_RADIUS_RANGE_M = (0.4, 1.0)
+NUM_ROCK_CLUSTERS = 4
+ROCKS_PER_CLUSTER = 6
+CLUSTER_SPREAD_RADIUS_M = 2.5  # rocks scattered within this radius of a cluster center
+CLUSTER_CENTER_MIN_GAP_M = 5.0  # keeps clusters visually/functionally distinct from each other
+ROCK_RADIUS_RANGE_M = (0.4, 0.9)
 INTRA_CLUSTER_GAP_M = 0.3  # tight spacing within a cluster -- the actual density test
 
 
@@ -116,8 +144,8 @@ def _generate_obstacle_field(seed=OBSTACLE_FIELD_SEED):
     attempts = 0
     while len(trees) < NUM_TREES and attempts < NUM_TREES * 300:
         attempts += 1
-        x = rng.uniform(BOUNDS[0][0] + 3.0, BOUNDS[1][0] - 3.0)
-        y = rng.uniform(BOUNDS[0][1] + 3.0, BOUNDS[1][1] - 3.0)
+        x = rng.uniform(SEARCH_AREA_BOUNDS[0][0] + 3.0, SEARCH_AREA_BOUNDS[1][0] - 3.0)
+        y = rng.uniform(SEARCH_AREA_BOUNDS[0][1] + 3.0, SEARCH_AREA_BOUNDS[1][1] - 3.0)
         radius = rng.uniform(*TREE_RADIUS_RANGE_M)
         if not far_from_starts(x, y, radius) or clashes(x, y, radius, TREE_MIN_GAP_M):
             continue
@@ -125,15 +153,15 @@ def _generate_obstacle_field(seed=OBSTACLE_FIELD_SEED):
         trees.append(CircleObstacle(center=(x, y), radius_m=radius))
 
     # Force a couple of clusters directly into the corridor between
-    # ROVER_START and INITIAL_PET_POS (both at y=30) -- otherwise purely
-    # random placement can land every cluster off to the side, and the
-    # default straight-shot run never actually has to route around one.
-    cluster_centers = [(25.0, 32.0), (48.0, 28.0)]
+    # ROVER_START and INITIAL_PET_POS -- otherwise purely random placement
+    # can land every cluster off to the side, and the default straight-shot
+    # run never actually has to route around one.
+    cluster_centers = [(14.0, 10.0), (24.0, 18.0)]
     attempts = 0
     while len(cluster_centers) < NUM_ROCK_CLUSTERS and attempts < NUM_ROCK_CLUSTERS * 300:
         attempts += 1
-        cx = rng.uniform(BOUNDS[0][0] + 6.0, BOUNDS[1][0] - 6.0)
-        cy = rng.uniform(BOUNDS[0][1] + 6.0, BOUNDS[1][1] - 6.0)
+        cx = rng.uniform(SEARCH_AREA_BOUNDS[0][0] + 5.0, SEARCH_AREA_BOUNDS[1][0] - 5.0)
+        cy = rng.uniform(SEARCH_AREA_BOUNDS[0][1] + 5.0, SEARCH_AREA_BOUNDS[1][1] - 5.0)
         if not far_from_starts(cx, cy, CLUSTER_SPREAD_RADIUS_M):
             continue
         if any(np.hypot(cx - ox, cy - oy) < CLUSTER_CENTER_MIN_GAP_M for ox, oy in cluster_centers):
@@ -150,7 +178,8 @@ def _generate_obstacle_field(seed=OBSTACLE_FIELD_SEED):
             dist = rng.uniform(0, CLUSTER_SPREAD_RADIUS_M)
             x, y = cx + dist * np.cos(angle), cy + dist * np.sin(angle)
             radius = rng.uniform(*ROCK_RADIUS_RANGE_M)
-            if not (BOUNDS[0][0] < x < BOUNDS[1][0] and BOUNDS[0][1] < y < BOUNDS[1][1]):
+            if not (SEARCH_AREA_BOUNDS[0][0] < x < SEARCH_AREA_BOUNDS[1][0] and
+                    SEARCH_AREA_BOUNDS[0][1] < y < SEARCH_AREA_BOUNDS[1][1]):
                 continue
             if not far_from_starts(x, y, radius) or clashes(x, y, radius, INTRA_CLUSTER_GAP_M):
                 continue
@@ -278,6 +307,33 @@ def enu_bearing_deg(delta_east, delta_north):
     return np.degrees(np.arctan2(delta_east, delta_north)) % 360.0
 
 
+MIN_LEG_LENGTH_M = 1.5
+
+
+def _drop_short_segments(path, min_length_m=MIN_LEG_LENGTH_M):
+    """Filter out intermediate waypoints that create segments shorter than
+    min_length_m. A*'s grid-based path can end with a very short final
+    corrective segment (seen as low as ~0.57m) that requires a sharp turn
+    -- shorter than the rover's turning radius at this speed can actually
+    complete, so instead of ever crossing past that waypoint it loops
+    around it forever. Always keeps the first and last point of the path.
+    """
+    if len(path) <= 2:
+        return path
+    filtered = [path[0]]
+    for i in range(1, len(path) - 1):
+        if np.linalg.norm(path[i] - filtered[-1]) >= min_length_m:
+            filtered.append(path[i])
+    # The loop above only guards spacing *between* intermediate points --
+    # it doesn't stop the last one from being too close to the goal, which
+    # is exactly where the short-segment bug was actually observed. Pop
+    # back further until the final approach is long enough too.
+    while len(filtered) > 1 and np.linalg.norm(path[-1] - filtered[-1]) < min_length_m:
+        filtered.pop()
+    filtered.append(path[-1])
+    return np.array(filtered)
+
+
 def play_pet_sound():
     try:
         subprocess.Popen(["afplay", DOG_BARK_MP3])
@@ -297,8 +353,48 @@ class PetRescueSim:
         self.wp_idx = 1
         self.done = False
 
+        # Autonomous search state. search_waypoints are lawnmower coverage
+        # milestones (obstacles ignored, per lawnmower.py); each leg
+        # between consecutive milestones is routed with plan_path/A* so
+        # the rover actually avoids the field's trees/rocks while
+        # sweeping. search_exhausted means full coverage finished without
+        # a detection -- the rover just idles at that point (no
+        # give-up/re-search behavior defined yet).
+        corners = [
+            (SEARCH_AREA_BOUNDS[0][0], SEARCH_AREA_BOUNDS[0][1]), (SEARCH_AREA_BOUNDS[1][0], SEARCH_AREA_BOUNDS[0][1]),
+            (SEARCH_AREA_BOUNDS[1][0], SEARCH_AREA_BOUNDS[1][1]), (SEARCH_AREA_BOUNDS[0][0], SEARCH_AREA_BOUNDS[1][1]),
+        ]
+        self.search_waypoints = generate_lawnmower_path(corners, LAWNMOWER_SWATH_WIDTH_M, start_corner=ROVER_START)
+        self.search_leg_idx = 0
+        self.search_exhausted = False
+        self._plan_next_search_leg()
+
+    def _plan_next_search_leg(self):
+        """Plan an obstacle-avoiding route to the next lawnmower coverage
+        waypoint. Skips (rather than getting stuck on) a leg whose target
+        falls inside an obstacle's inflated footprint -- lawnmower.py
+        doesn't know about obstacles, so this can legitimately happen.
+        """
+        while self.search_leg_idx < len(self.search_waypoints):
+            target = self.search_waypoints[self.search_leg_idx]
+            try:
+                self.path = _drop_short_segments(
+                    plan_path(tuple(self.pos), tuple(target), BOUNDS, CELL_SIZE_M, OBSTACLES, INFLATION_M)
+                )
+            except ValueError:
+                self.search_leg_idx += 1
+                continue
+            self.wp_idx = 1 if len(self.path) > 1 else 0
+            if len(self.path) > 1:
+                self.heading_deg = enu_bearing_deg(*(self.path[1] - self.path[0]))
+            return
+        self.search_exhausted = True
+        self.path = None
+
     def trigger_pet_sound(self, pet_pos):
-        """Attempt to plan a path to `pet_pos` and start approaching.
+        """Attempt to plan a path to `pet_pos` and start approaching,
+        interrupting the autonomous search from wherever the rover
+        currently is.
 
         Returns (True, None) on success. Returns (False, message) -- and
         leaves the FSM in SEARCHING -- if `pet_pos` is unreachable, e.g.
@@ -308,11 +404,15 @@ class PetRescueSim:
         PyBullet window never sees stdout.
         """
         if self.fsm.state.name != "SEARCHING":
+            print(f"SPACE ignored -- FSM is in {self.fsm.state.name}, not SEARCHING (press R to reset if this is unexpected)")
             return False, None
 
         try:
-            path = plan_path(tuple(self.pos), tuple(pet_pos), BOUNDS, CELL_SIZE_M, OBSTACLES, INFLATION_M)
-        except ValueError:
+            path = _drop_short_segments(
+                plan_path(tuple(self.pos), tuple(pet_pos), BOUNDS, CELL_SIZE_M, OBSTACLES, INFLATION_M)
+            )
+        except ValueError as e:
+            print(f"SPACE pressed but pet unreachable from {tuple(self.pos)} to {tuple(pet_pos)}: {e}")
             return False, "Can't reach the pet from there -- move it and try again"
 
         play_pet_sound()
@@ -325,9 +425,21 @@ class PetRescueSim:
         return True, None
 
     def step(self):
-        if self.fsm.state.name != "APPROACHING" or self.done:
+        if self.done:
             return
+        if self.fsm.state.name == "SEARCHING":
+            self._step_searching()
+        elif self.fsm.state.name == "APPROACHING":
+            self._step_approaching()
 
+    def _step_searching(self):
+        if self.search_exhausted or self.path is None:
+            return  # full coverage swept, nothing left to do until triggered
+        if self._advance_along_path():
+            self.search_leg_idx += 1
+            self._plan_next_search_leg()
+
+    def _step_approaching(self):
         # Check against the true goal every step, not just once we happen
         # to be chasing the final waypoint -- A*'s simplified path often
         # bunches its last couple of waypoints close together near the
@@ -338,7 +450,15 @@ class PetRescueSim:
             self.fsm.handle_event(MissionEvent.TARGET_REACHED)  # -> COMFORTING
             self.done = True
             return
+        self._advance_along_path()
 
+    def _advance_along_path(self):
+        """Drive one kinematic step toward self.path[self.wp_idx],
+        auto-advancing wp_idx as waypoints are reached/passed. Returns
+        True once the final waypoint of self.path has been reached, so
+        callers (search-leg vs. pet-approach) can react to "done with this
+        path" in their own way.
+        """
         target_wp = self.path[self.wp_idx]
         delta = target_wp - self.pos
         dist_to_current = np.linalg.norm(delta)
@@ -361,24 +481,57 @@ class PetRescueSim:
             if np.dot(segment_dir, segment_dir) > 1e-9:
                 should_advance = np.dot(self.pos - target_wp, segment_dir) > 0
 
-        if should_advance and has_next:
-            self.wp_idx += 1
-            target_wp = self.path[self.wp_idx]
-            delta = target_wp - self.pos
+        reached_final = False
+        if should_advance:
+            if has_next:
+                self.wp_idx += 1
+                target_wp = self.path[self.wp_idx]
+                delta = target_wp - self.pos
+            else:
+                reached_final = True
 
         target_bearing = enu_bearing_deg(delta[0], delta[1])
         left, right = compute_motor_commands(self.heading_deg, target_bearing, BASE_SPEED, KP)
         self.heading_deg = wrap_to_180(self.heading_deg + (right - left) * TURN_RATE_DEG_PER_CMD)
         heading_rad = np.radians(self.heading_deg)
         step_vec = SIM_SPEED_MPS * DT * np.array([np.sin(heading_rad), np.cos(heading_rad)])
-        self.pos = self.pos + step_vec
+        # Clamped to BOUNDS -- a lawnmower waypoint can sit exactly at a
+        # field corner, and the "passed this waypoint" overshoot check
+        # above can push the rover minutely past it. Without this, that
+        # left self.pos just outside BOUNDS, which made every subsequent
+        # leg's plan_path call fail instantly (start point out of bounds)
+        # and cascade through all remaining legs in one step with no
+        # actual movement -- confirmed by tracing search_leg_idx jumping
+        # straight to "exhausted" after reaching the first corner waypoint.
+        self.pos = np.clip(self.pos + step_vec, BOUNDS[0], BOUNDS[1])
+        return reached_final
+
+
+def build_base_marker():
+    """A visible marker at ROVER_START -- a landing-pad disc the rover
+    spawns on, plus a small pole+flag just outside it so it doesn't clip
+    through the Husky model. Purely cosmetic (mass=0, no collision).
+    """
+    pad_vis = p.createVisualShape(p.GEOM_CYLINDER, radius=1.2, length=0.08, rgbaColor=[0.9, 0.85, 0.2, 1.0])
+    p.createMultiBody(baseMass=0, baseVisualShapeIndex=pad_vis, basePosition=[ROVER_START[0], ROVER_START[1], 0.04])
+
+    pole_pos = [ROVER_START[0] + 1.4, ROVER_START[1], 0.6]
+    pole_vis = p.createVisualShape(p.GEOM_CYLINDER, radius=0.04, length=1.2, rgbaColor=[0.3, 0.3, 0.3, 1.0])
+    p.createMultiBody(baseMass=0, baseVisualShapeIndex=pole_vis, basePosition=pole_pos)
+
+    flag_vis = p.createVisualShape(p.GEOM_BOX, halfExtents=[0.25, 0.02, 0.15], rgbaColor=[0.85, 0.15, 0.15, 1.0])
+    p.createMultiBody(
+        baseMass=0, baseVisualShapeIndex=flag_vis,
+        basePosition=[pole_pos[0] + 0.25, pole_pos[1], 1.1],
+    )
 
 
 def build_world():
     p.setAdditionalSearchPath(pybullet_data.getDataPath())
-    plane_id = p.loadURDF("plane100.urdf")  # 100x100m tile, big enough to cover the 80x60m field
+    plane_id = p.loadURDF("plane100.urdf")  # 100x100m tile, comfortably covers the 80x60m world
     grass_texture_id = p.loadTexture(GRASS_TEXTURE_PATH)
     p.changeVisualShape(plane_id, -1, textureUniqueId=grass_texture_id, rgbaColor=[1, 1, 1, 1])
+    build_base_marker()
 
     for tree in TREES:
         trunk_col = p.createCollisionShape(p.GEOM_CYLINDER, radius=0.3, height=2.0)
@@ -497,9 +650,12 @@ def set_husky_pose(husky, pos, heading_deg):
     p.resetBasePositionAndOrientation(husky, [pos[0], pos[1], HUSKY_SPAWN_Z], quat)
 
 
-def _status_label(state_name):
+def _status_label(sim):
+    state_name = sim.fsm.state.name
+    if state_name == "SEARCHING" and sim.search_exhausted:
+        return "SEARCH AREA FULLY COVERED, IDLE -- SPACE still triggers, R resets, WASD/Z/X/IJKL camera"
     return {
-        "SEARCHING": "SEARCHING -- arrows move pet, SPACE triggers, R resets, WASD/Z/X/IJKL camera",
+        "SEARCHING": "AUTONOMOUSLY SEARCHING -- arrows move pet, SPACE triggers early, R resets, WASD/Z/X/IJKL camera",
         "APPROACHING": "APPROACHING pet -- R resets, WASD/Z/X/IJKL camera",
         "COMFORTING": "FOUND THE PET! -- R to reset, WASD/Z/X/IJKL camera",
     }.get(state_name, state_name)
@@ -526,7 +682,7 @@ def run_live(sim, husky, pet_id):
 
     apply_camera()
     status_text_id = p.addUserDebugText(
-        _status_label(sim.fsm.state.name), STATUS_TEXT_POS, textColorRGB=[1, 1, 1], textSize=1.5,
+        _status_label(sim), STATUS_TEXT_POS, textColorRGB=[1, 1, 1], textSize=1.5,
     )
     pet_pos = np.array(INITIAL_PET_POS, dtype=float)
     marker_ids = []
@@ -537,9 +693,10 @@ def run_live(sim, husky, pet_id):
     onboard_frame = render_onboard_camera(sim.pos, sim.heading_deg, onboard_pan_deg, onboard_tilt_deg)
 
     print("Live window running.")
+    print("  - Rover autonomously sweeps the field until the pet is found or SPACE is pressed.")
     print("  - Arrow keys move the pet (dog model) while SEARCHING.")
-    print("  - SPACE triggers the pet sound and starts the search.")
-    print("  - R resets everything (rover, pet, mission state) at any time.")
+    print("  - SPACE interrupts the search early and sends the rover straight to the pet.")
+    print("  - R resets everything (rover, pet, mission state, and the search) at any time.")
     print("  - WASD orbits/tilts the 3rd-person camera, Z/X zooms in/out (tracks the rover).")
     print(f"  - '{ONBOARD_CAM_WINDOW_NAME}' window shows the rover's onboard camera feed.")
     print("  - IJKL pans/tilts the onboard camera itself, independent of the rover's heading.")
@@ -611,8 +768,13 @@ def run_live(sim, husky, pet_id):
                     pet_pos = np.clip(pet_pos, BOUNDS[0], BOUNDS[1])
                     set_pet_pose(pet_id, pet_pos)
 
-                space_down = bool(events.get(SPACEBAR, 0) & p.KEY_IS_DOWN)
-                if space_down and not space_was_down:
+            # Checked every frame regardless of state (not just while
+            # SEARCHING) so a press while already APPROACHING/COMFORTING
+            # -- e.g. an earlier press succeeded without being noticed --
+            # is at least logged instead of silently doing nothing.
+            space_down = bool(events.get(SPACEBAR, 0) & p.KEY_IS_DOWN)
+            if space_down and not space_was_down:
+                if sim.fsm.state.name == "SEARCHING":
                     ok, message = sim.trigger_pet_sound(pet_pos)
                     if not ok and message:
                         if fail_message_id is not None:
@@ -621,9 +783,9 @@ def run_live(sim, husky, pet_id):
                             message, FAIL_MESSAGE_POS, textColorRGB=[1, 0.2, 0.2], textSize=1.5,
                         )
                         fail_message_expire_step = step_i + FAIL_MESSAGE_DURATION_STEPS
-                space_was_down = space_down
-            else:
-                space_was_down = False
+                else:
+                    print(f"SPACE pressed but FSM is already {sim.fsm.state.name}, not SEARCHING -- ignored (press R to reset)")
+            space_was_down = space_down
 
             if fail_message_id is not None and step_i >= fail_message_expire_step:
                 p.removeUserDebugItem(fail_message_id)
@@ -644,7 +806,7 @@ def run_live(sim, husky, pet_id):
 
             p.removeUserDebugItem(status_text_id)
             status_text_id = p.addUserDebugText(
-                _status_label(sim.fsm.state.name), STATUS_TEXT_POS, textColorRGB=[1, 1, 1], textSize=1.5,
+                _status_label(sim), STATUS_TEXT_POS, textColorRGB=[1, 1, 1], textSize=1.5,
             )
 
             # Expensive (~115-180ms on this scene) regardless of renderer --

@@ -54,7 +54,7 @@ nav/
 ```
 
 Git repo lives at the PAWS_RoverCode root (one level up from `nav/`), pushed to
-https://github.com/Mukund1608/PAWS_Nav — `main` tracks `origin/main`.
+https://github.com/Mukund1608/PAWS_Rover — `main` tracks `origin/main`.
 Note: the `nav/.venv` symlinks point at a Homebrew `python@3.14` install: if
 `.venv/bin/python` ever comes up broken (e.g. after a `brew` upgrade/cleanup),
 `brew install python@3.14` restores it without needing to recreate the venv.
@@ -222,17 +222,23 @@ Since a teammate's real (picture-based) detection pipeline is coming but isn't r
 
 This is the recommended first build target, since it's the piece everything else (autonomous search, satellite view context, MDR's core "how does the rover actually find the dog" story) depends on.
 
-## Picking this back up
+## Git workflow (read this first when resuming)
 
-**Status: presentation-ready, confirmed working live** by you on 2026-07-13 — multiple full runs (3 triggers in the final session alone), arrow-key movement, SPACE trigger, R reset, real dog model + bark sound, safe-stop-distance all working end to end with no crashes. This is the demo used for today's presentation.
+`main` is kept demo-ready at all times — a teammate also pushes to it directly, and it should always reflect a working, presentable state. New feature work happens on branches, merged back once verified. **Currently active: `feature/autonomous-search`**, pushed to `origin/feature/autonomous-search`. Check `git branch --show-current` on resume; don't assume you're on `main`.
 
-**Deliberate scope decision (2026-07-13)**: discussed adding a camera/CV module and modeling different sensor types (the rover's real 3 sensors weren't specified to me, and the "pet sound" trigger is currently just a keyboard stand-in with no real sensor model behind it — see the conversation this session for the full reasoning). Decided **not** to build that out before today's presentation — SPACE-as-trigger stays as-is. This is a real gap between the demo and any real sensor pipeline, worth returning to explicitly before the *final* review (which was described as needing more than a quick demo).
+## Picking this back up (most recent session)
 
-Open items, not blockers, whenever you want to revisit:
-- Which of the rover's 3 real sensors handles pet-detection, and modeling that sensor's actual behavior (bearing-only mic-array style, or camera/CV via the existing `visual_servo.py`, etc.) instead of the current omniscient-coordinates keyboard trigger.
-- Two small design questions noted in the section above: hide the pet until found (vs. visible from frame 1), and prevent-vs-fail-gracefully on invalid pet placement.
-- Whether to commit the demo track (`path_planning.py` + its tests + the sim scripts + the dog/bark assets + conda env setup instructions) to git — still uncommitted, working-directory only, by your earlier request.
+Working on the MDR priority list (bigger environment / autonomous search / satellite view / pet wandering / mission input, roughly in that order — see the priority chart discussed this session). This session built **autonomous search** on `feature/autonomous-search`:
 
-After that, the original build-order question still stands: **VFH (Vector Field Histogram) obstacle avoidance** was the last stretch-goal item — `path_planning.py`'s A* now covers the "find the best path around known static obstacles" need the demo wanted, but VFH proper (reactive, sensor-based, no global map) is still undone if you want it. Worth revisiting whether it's still wanted given A* is now doing the job, or whether the next real milestone is ROS integration/hardware bring-up instead.
+- **Autonomous lawnmower search**: `PetRescueSim` now generates a `lawnmower.py` coverage path on init and drives it leg-by-leg (each leg routed around obstacles via `plan_path`) instead of idling until SPACE. SPACE still works exactly as before — it interrupts the search from wherever the rover currently is and reroutes straight to the pet. Refactored `step()`/`_advance_along_path()` so search-leg-following and pet-approach share the same (already-debugged) waypoint logic.
+- **Environment**: `BOUNDS` (legal-movement world, what A* and pet-dragging respect) is back to the original 80×60m per your explicit request. A new, smaller `SEARCH_AREA_BOUNDS` (40×30m) is what the obstacle field and the autonomous sweep are actually confined to — same compact, dense forest as before, just now sitting inside the bigger world instead of being the whole world. `ROVER_START` moved to near a `SEARCH_AREA_BOUNDS` corner so the first sweep leg is only a few meters, per your request, and a visible base marker (yellow pad + pole + flag) now sits at `ROVER_START`.
+- **Bug fixed — infinite loop on a short segment**: A*'s path can end with a very short final corrective segment (seen as low as ~0.57m) requiring a sharp turn the rover's turning radius can't complete at speed, so it circled the waypoint forever instead of ever crossing past it. Fixed with `_drop_short_segments()`, applied to every planned path (search legs and pet-approach both) — merges away any segment shorter than `MIN_LEG_LENGTH_M` (1.5m), always keeping the true start/goal.
+- **Diagnostics**: SPACE-press handling now prints to the terminal in every case (success, unreachable-pet failure, or pressed-while-not-SEARCHING) — previously failures were silent to stdout and only shown as on-screen text in the PyBullet window, which made remote debugging impossible.
 
-Everything in the "Where we are in the build order" section above (modules 1–5, i.e. gps_utils/lawnmower/bearing/heading_controller/mission_fsm/visual_servo) is committed and pushed to https://github.com/Mukund1608/PAWS_Nav (`main` branch). Everything in the "Demo track" section above is **uncommitted, working-directory only** — check with the user before committing or pushing any of it.
+**Not yet committed** — everything above is sitting in the working directory on `feature/autonomous-search`. Verified: 61/61 core tests pass, full sweep completes (~620 steps, ~62s), SPACE-interrupt-to-pet works, actual driven-trajectory obstacle clearance is comfortably positive (~0.6-1.0m).
+
+**What SPACE actually does, for anyone picking this up cold**: it hands the rover the pet's exact live coordinates directly — no sensor model, no estimation, zero uncertainty. This is still the same omniscient-knowledge placeholder flagged throughout this project; it is not simulating detection of any kind. That gap is exactly what the still-pending "detection pipeline" work (see the build plan above) is meant to close.
+
+Next up per the priority ordering: satellite/GPS overhead view, then pet wandering, then the mission input workflow (photo + last known location + search area), with the after-finding process and real detection pipeline integration deferred behind those (the after-finding process explicitly deprioritized by you; the detection pipeline waiting on your teammate's real implementation).
+
+Everything in the "Where we are in the build order" section above (modules 1–5) is committed and pushed to https://github.com/Mukund1608/PAWS_Rover (`main` branch). Everything in the "Demo track" section is uncommitted-on-`main` but progressively committed on feature branches — check `git log` and `git branch` on resume rather than assuming from this file alone, since branch state changes faster than this doc does.
