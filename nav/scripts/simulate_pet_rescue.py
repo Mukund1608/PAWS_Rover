@@ -1,11 +1,12 @@
-"""Interactive demo: a rover waits near a few trees until it "hears" a pet
-(you press SPACE), then plans the best path around the trees and
-autonomously drives to find it. In --live mode, use the arrow keys to move
-the pet to wherever you want before triggering -- the rover reads the
-pet's current position at trigger time, so moving it to different spots
-demonstrates the path planner adapting to different cases in one session.
-Press R at any time to fully reset (rover, pet, and mission state all back
-to their starting positions) without restarting the script.
+"""Interactive demo: a rover waits in a large field scattered with trees and
+rocks until it "hears" a pet (you press SPACE), then plans the best path
+around the obstacle field and autonomously drives to find it. In --live
+mode, use the arrow keys to move the pet to wherever you want before
+triggering -- the rover reads the pet's current position at trigger time,
+so moving it to different spots demonstrates the path planner adapting to
+different cases in one session. Press R at any time to fully reset (rover,
+pet, and mission state all back to their starting positions) without
+restarting the script.
 
 The camera is keyboard-controlled (WASD to orbit/tilt, Z/X to zoom) and
 automatically tracks the rover's position, rather than relying on
@@ -15,29 +16,31 @@ get overridden), by request since mouse/trackpad control wasn't reliable.
 
 Drives the real paws_nav stack -- MissionFSM for INITIALIZING/SEARCHING/
 APPROACHING/COMFORTING, path_planning.plan_path (A*) for the route around
-the trees, heading_controller.compute_motor_commands for steering -- on a
-Husky rover model in PyBullet. The rover is moved kinematically each step
-from the controller output (not physics-driven wheel torques), same
-approach as the other sim scripts in this repo.
+the obstacle field, heading_controller.compute_motor_commands for steering
+-- on a Husky rover model in PyBullet. The rover is moved kinematically
+each step from the controller output (not physics-driven wheel torques),
+same approach as the other sim scripts in this repo.
 
-The "pet sound" is simulated with macOS `say` (falls back to a print if
-unavailable) -- there's no real audio pipeline here, SPACE just stands in
-for whatever would trigger MissionEvent.TARGET_DETECTED for real (a mic
-array, a CV detection, etc).
+The "pet sound" plays a real bark clip via macOS `afplay` (falls back to a
+print if unavailable) -- there's no real audio pipeline here, SPACE just
+stands in for whatever would trigger MissionEvent.TARGET_DETECTED for real
+(a mic array, a CV detection, etc).
 
 Requires the paws_sim3d conda env (pybullet has no macOS wheels on PyPI;
 see nav/CHECKPOINT.md):
 
 Live, interactive (arrow keys move the pet, SPACE triggers, R resets,
-WASD/Z/X control the camera):
+WASD/Z/X control the camera, IJKL pans/tilts the onboard camera):
 
     conda run -n paws_sim3d python scripts/simulate_pet_rescue.py --live
 
-Save a GIF instead (headless -- auto-triggers the sound after ~1s since
+Save a video instead (headless -- auto-triggers the sound after ~1s since
 there's no real keyboard in headless mode, using the pet's initial spawn
-position):
+position). MP4 by default -- GIF compresses this environment's grass
+texture and lighting very poorly (30-55MB for one run); pass a .gif path
+if you specifically need one anyway:
 
-    conda run -n paws_sim3d python scripts/simulate_pet_rescue.py --save scripts/pet_rescue_demo.gif
+    conda run -n paws_sim3d python scripts/simulate_pet_rescue.py --save scripts/pet_rescue_demo.mp4
 """
 
 import argparse
@@ -57,20 +60,109 @@ from paws_nav.heading_controller import compute_motor_commands, wrap_to_180
 from paws_nav.mission_fsm import MissionEvent, MissionFSM, Target
 from paws_nav.path_planning import CircleObstacle, plan_path
 
-BOUNDS = ((0.0, 0.0), (32.0, 20.0))
-CELL_SIZE_M = 0.3
-INFLATION_M = 0.5  # ~Husky half-width + margin
+BOUNDS = ((0.0, 0.0), (80.0, 60.0))
+CELL_SIZE_M = 0.4  # coarser than the old 0.3m -- keeps the A* grid (~30k cells) fast at this larger scale
+# ~Husky half-width + margin, but also needs to absorb how much the
+# proportional heading controller cuts corners near waypoints at this
+# speed -- 0.5m measured as low as -0.33m *actual* clearance to a tree's
+# true radius (i.e. clipping through it) despite the *planned* path
+# clearing it by ~0.5m. Empirically swept: 1.0m keeps actual driven
+# clearance comfortably positive (~0.58m) across this obstacle field.
+INFLATION_M = 1.0
 
-ROVER_START = (3.0, 10.0)
-
-TREES = [
-    CircleObstacle(center=(13.0, 6.0), radius_m=2.0),
-    CircleObstacle(center=(13.0, 14.0), radius_m=2.0),
-    CircleObstacle(center=(22.0, 10.0), radius_m=2.0),
-]
-PET_TREE_INDEX = 2  # the pet starts hiding behind TREES[2]
-INITIAL_PET_POS = (26.0, 10.0)  # on the far side of TREES[2] from ROVER_START; movable in --live
+ROVER_START = (5.0, 30.0)
+INITIAL_PET_POS = (70.0, 30.0)  # far side of the field; movable in --live
 PET_MOVE_SPEED_MPS = 4.0  # arrow-key move speed, in world (not camera-relative) ENU directions
+
+# Procedurally generated obstacle field -- replaces the old fixed 3-tree
+# layout so there's enough real obstacle density to stress-test the path
+# planner. Fixed seed so the layout is reproducible run to run, not
+# different every launch.
+OBSTACLE_FIELD_SEED = 42
+START_CLEAR_RADIUS_M = 6.0  # no obstacles placed within this radius of ROVER_START / INITIAL_PET_POS
+
+NUM_TREES = 14
+TREE_RADIUS_RANGE_M = (1.5, 2.8)
+TREE_MIN_GAP_M = 1.0  # spacing trees keep from everything else
+
+# Rocks are placed in tight clusters rather than scattered individually --
+# a uniform sparse scatter didn't force any real avoidance behavior, since
+# there was almost always a wide-open gap nearby. Clusters create genuine
+# close-quarters obstacle fields the planner has to route through gaps in
+# or go around entirely.
+NUM_ROCK_CLUSTERS = 6
+ROCKS_PER_CLUSTER = 7
+CLUSTER_SPREAD_RADIUS_M = 3.0  # rocks scattered within this radius of a cluster center
+CLUSTER_CENTER_MIN_GAP_M = 7.0  # keeps clusters visually/functionally distinct from each other
+ROCK_RADIUS_RANGE_M = (0.4, 1.0)
+INTRA_CLUSTER_GAP_M = 0.3  # tight spacing within a cluster -- the actual density test
+
+
+def _generate_obstacle_field(seed=OBSTACLE_FIELD_SEED):
+    rng = np.random.default_rng(seed)
+    placed = []  # (x, y, radius) of everything placed so far, for spacing checks
+
+    def far_from_starts(x, y, radius):
+        if np.hypot(x - ROVER_START[0], y - ROVER_START[1]) < START_CLEAR_RADIUS_M + radius:
+            return False
+        if np.hypot(x - INITIAL_PET_POS[0], y - INITIAL_PET_POS[1]) < START_CLEAR_RADIUS_M + radius:
+            return False
+        return True
+
+    def clashes(x, y, radius, min_gap):
+        return any(np.hypot(x - ox, y - oy) < radius + orad + min_gap for ox, oy, orad in placed)
+
+    trees = []
+    attempts = 0
+    while len(trees) < NUM_TREES and attempts < NUM_TREES * 300:
+        attempts += 1
+        x = rng.uniform(BOUNDS[0][0] + 3.0, BOUNDS[1][0] - 3.0)
+        y = rng.uniform(BOUNDS[0][1] + 3.0, BOUNDS[1][1] - 3.0)
+        radius = rng.uniform(*TREE_RADIUS_RANGE_M)
+        if not far_from_starts(x, y, radius) or clashes(x, y, radius, TREE_MIN_GAP_M):
+            continue
+        placed.append((x, y, radius))
+        trees.append(CircleObstacle(center=(x, y), radius_m=radius))
+
+    # Force a couple of clusters directly into the corridor between
+    # ROVER_START and INITIAL_PET_POS (both at y=30) -- otherwise purely
+    # random placement can land every cluster off to the side, and the
+    # default straight-shot run never actually has to route around one.
+    cluster_centers = [(25.0, 32.0), (48.0, 28.0)]
+    attempts = 0
+    while len(cluster_centers) < NUM_ROCK_CLUSTERS and attempts < NUM_ROCK_CLUSTERS * 300:
+        attempts += 1
+        cx = rng.uniform(BOUNDS[0][0] + 6.0, BOUNDS[1][0] - 6.0)
+        cy = rng.uniform(BOUNDS[0][1] + 6.0, BOUNDS[1][1] - 6.0)
+        if not far_from_starts(cx, cy, CLUSTER_SPREAD_RADIUS_M):
+            continue
+        if any(np.hypot(cx - ox, cy - oy) < CLUSTER_CENTER_MIN_GAP_M for ox, oy in cluster_centers):
+            continue
+        cluster_centers.append((cx, cy))
+
+    rocks = []
+    for cx, cy in cluster_centers:
+        placed_in_cluster = 0
+        attempts = 0
+        while placed_in_cluster < ROCKS_PER_CLUSTER and attempts < ROCKS_PER_CLUSTER * 200:
+            attempts += 1
+            angle = rng.uniform(0, 2 * np.pi)
+            dist = rng.uniform(0, CLUSTER_SPREAD_RADIUS_M)
+            x, y = cx + dist * np.cos(angle), cy + dist * np.sin(angle)
+            radius = rng.uniform(*ROCK_RADIUS_RANGE_M)
+            if not (BOUNDS[0][0] < x < BOUNDS[1][0] and BOUNDS[0][1] < y < BOUNDS[1][1]):
+                continue
+            if not far_from_starts(x, y, radius) or clashes(x, y, radius, INTRA_CLUSTER_GAP_M):
+                continue
+            placed.append((x, y, radius))
+            rocks.append(CircleObstacle(center=(x, y), radius_m=radius))
+            placed_in_cluster += 1
+
+    return trees, rocks
+
+
+TREES, ROCKS = _generate_obstacle_field()
+OBSTACLES = TREES + ROCKS
 
 BASE_SPEED = 1.0
 KP = 1.5
@@ -81,16 +173,27 @@ KP = 1.5
 SIM_SPEED_MPS = 4.0
 TURN_RATE_DEG_PER_CMD = 25.0
 DT = 0.1
-# Must stay comfortably larger than one step's travel distance
-# (SIM_SPEED_MPS * DT = 0.4m) -- otherwise the rover can overshoot a
-# waypoint in a single step without ever registering as "close enough",
-# and circles it forever. This bit us once already at the old 1.5 m/s
-# speed's tighter tolerance; scaled up here to match the faster speed.
-WAYPOINT_TOLERANCE_M = 0.6
-SAFE_STOP_DISTANCE_M = 1.5  # how close the rover gets to the pet before stopping -- not on top of it
+# Kept tight for corner precision (a loose tolerance made the rover switch
+# to the next waypoint well before actually reaching the current one,
+# cutting corners close enough to clip nearby obstacles -- confirmed by
+# comparing planned-path clearance, ~0.5m, against actual driven-trajectory
+# clearance, as low as 0.124m, in this obstacle field). The "already closer
+# to the next waypoint than this one" check in step() independently
+# handles the higher speed's larger per-step travel distance overshooting
+# this tolerance, so it doesn't need to be loosened to avoid circling.
+WAYPOINT_TOLERANCE_M = 0.3
+SAFE_STOP_DISTANCE_M = 2.5  # how close the rover gets to the pet before stopping -- not on top of it
 
 HUSKY_SPAWN_Z = 0.15
 TRAIL_MARKER_EVERY_N_STEPS = 8
+# render_onboard_camera costs ~115-180ms on this scene regardless of
+# renderer choice (scene complexity, not resolution, is the bottleneck --
+# see its docstring). Calling it every simulation step would stall
+# keyboard responsiveness (SPACE/R presses can land entirely between two
+# slow polls and never register), so it's only re-rendered every Nth step
+# in --live; the cv2 window keeps showing the last rendered frame in
+# between, which still reads as "live" at a few Hz.
+ONBOARD_RENDER_EVERY_N_STEPS = 3
 
 # Dog model: raw OBJ vertex extents are (x=9.36, y=38.67, z=26.53) in its own
 # unit system, Z-up (authored in 3ds Max, which matches pybullet's Z-up
@@ -101,15 +204,13 @@ TRAIL_MARKER_EVERY_N_STEPS = 8
 DOG_OBJ_PATH = os.path.join(NAV_DIR, "13463_Australian_Cattle_Dog_v3.obj")
 DOG_MODEL_SCALE = 1.2 / 38.6728
 DOG_BARK_MP3 = os.path.join(NAV_DIR, "dragon-studio-free-dog-bark-419014.mp3")
+GRASS_TEXTURE_PATH = os.path.join(NAV_DIR, "grass_texture.png")  # procedurally generated, see nav/CHECKPOINT.md
 PET_GROUND_Z = 0.05  # small clearance so the mesh doesn't z-fight the ground plane
 AUTO_TRIGGER_AFTER_STEPS = 20  # headless (--save) mode only; --live waits for SPACE
 
-# Starting camera pose for --live. Lower pitch than a top-down map view,
-# for a more head-on/eye-level feel. In --live, the camera target tracks
-# the rover's live position every frame (see run_live) rather than staying
-# fixed at CAMERA_TARGET -- CAMERA_TARGET is only used for the headless
-# GIF renderer, which has no rover-following camera.
-CAMERA_TARGET = [14.0, 10.0, 0.0]
+# Starting camera pose. Lower pitch than a top-down map view, for a more
+# head-on/eye-level feel. The look-at target tracks the rover's live
+# position every frame in both --live and the headless GIF renderer.
 CAMERA_DISTANCE = 26.0
 CAMERA_YAW = -40.0
 CAMERA_PITCH = -20.0
@@ -210,7 +311,7 @@ class PetRescueSim:
             return False, None
 
         try:
-            path = plan_path(tuple(self.pos), tuple(pet_pos), BOUNDS, CELL_SIZE_M, TREES, INFLATION_M)
+            path = plan_path(tuple(self.pos), tuple(pet_pos), BOUNDS, CELL_SIZE_M, OBSTACLES, INFLATION_M)
         except ValueError:
             return False, "Can't reach the pet from there -- move it and try again"
 
@@ -240,7 +341,27 @@ class PetRescueSim:
 
         target_wp = self.path[self.wp_idx]
         delta = target_wp - self.pos
-        if np.linalg.norm(delta) <= WAYPOINT_TOLERANCE_M and self.wp_idx < len(self.path) - 1:
+        dist_to_current = np.linalg.norm(delta)
+        has_next = self.wp_idx < len(self.path) - 1
+
+        # Advance either on tight arrival (tolerance kept small for corner
+        # precision -- see WAYPOINT_TOLERANCE_M) or, independent of that
+        # tolerance/step size, once the rover has crossed past the
+        # waypoint along this segment's direction of travel -- this is
+        # what actually prevents circling at higher speeds, not a loose
+        # tolerance. (An earlier version tried "closer to the next
+        # waypoint than this one," but that misfires on sharp turns --
+        # exactly where the path zigzags around obstacles -- since the
+        # next point can be geometrically closer purely because the path
+        # bends back, not because the current waypoint was reached.)
+        should_advance = dist_to_current <= WAYPOINT_TOLERANCE_M
+        if not should_advance and has_next:
+            prev_wp = self.path[self.wp_idx - 1] if self.wp_idx > 0 else self.pos
+            segment_dir = target_wp - prev_wp
+            if np.dot(segment_dir, segment_dir) > 1e-9:
+                should_advance = np.dot(self.pos - target_wp, segment_dir) > 0
+
+        if should_advance and has_next:
             self.wp_idx += 1
             target_wp = self.path[self.wp_idx]
             delta = target_wp - self.pos
@@ -255,21 +376,35 @@ class PetRescueSim:
 
 def build_world():
     p.setAdditionalSearchPath(pybullet_data.getDataPath())
-    p.loadURDF("plane.urdf")
+    plane_id = p.loadURDF("plane100.urdf")  # 100x100m tile, big enough to cover the 80x60m field
+    grass_texture_id = p.loadTexture(GRASS_TEXTURE_PATH)
+    p.changeVisualShape(plane_id, -1, textureUniqueId=grass_texture_id, rgbaColor=[1, 1, 1, 1])
 
-    for i, tree in enumerate(TREES):
-        is_pet_tree = i == PET_TREE_INDEX
+    for tree in TREES:
         trunk_col = p.createCollisionShape(p.GEOM_CYLINDER, radius=0.3, height=2.0)
         trunk_vis = p.createVisualShape(p.GEOM_CYLINDER, radius=0.3, length=2.0, rgbaColor=[0.4, 0.26, 0.13, 1.0])
         p.createMultiBody(
             baseMass=0, baseCollisionShapeIndex=trunk_col, baseVisualShapeIndex=trunk_vis,
             basePosition=[tree.center[0], tree.center[1], 1.0],
         )
-        canopy_color = [0.1, 0.55, 0.15, 0.9] if not is_pet_tree else [0.15, 0.5, 0.2, 0.9]
-        canopy_vis = p.createVisualShape(p.GEOM_SPHERE, radius=tree.radius_m, rgbaColor=canopy_color)
+        canopy_vis = p.createVisualShape(p.GEOM_SPHERE, radius=tree.radius_m, rgbaColor=[0.1, 0.55, 0.15, 0.9])
         p.createMultiBody(
             baseMass=0, baseVisualShapeIndex=canopy_vis,
             basePosition=[tree.center[0], tree.center[1], 2.0 + tree.radius_m * 0.5],
+        )
+
+    rock_rng = np.random.default_rng(OBSTACLE_FIELD_SEED + 1)  # separate stream, only for cosmetic rock variety
+    for rock in ROCKS:
+        half_extents = [rock.radius_m * s for s in rock_rng.uniform(0.7, 1.0, size=3)]
+        half_extents[2] *= 0.6  # rocks are squatter than they are wide
+        shade = rock_rng.uniform(0.35, 0.55)
+        rock_col = p.createCollisionShape(p.GEOM_BOX, halfExtents=half_extents)
+        rock_vis = p.createVisualShape(p.GEOM_BOX, halfExtents=half_extents, rgbaColor=[shade, shade * 0.95, shade * 0.85, 1.0])
+        yaw = rock_rng.uniform(0, 2 * np.pi)
+        p.createMultiBody(
+            baseMass=0, baseCollisionShapeIndex=rock_col, baseVisualShapeIndex=rock_vis,
+            basePosition=[rock.center[0], rock.center[1], half_extents[2]],
+            baseOrientation=p.getQuaternionFromEuler([0, 0, yaw]),
         )
 
     # Static body (mass=0) -- position is set directly each frame from
@@ -317,10 +452,26 @@ def render_onboard_camera(rover_pos, heading_deg, pan_deg=0.0, tilt_deg=0.0):
         fov=ONBOARD_CAM_FOV_DEG, aspect=ONBOARD_CAM_WIDTH / ONBOARD_CAM_HEIGHT,
         nearVal=ONBOARD_CAM_NEAR, farVal=ONBOARD_CAM_FAR,
     )
-    _, _, rgb, _, _ = p.getCameraImage(
+    # ER_TINY_RENDERER (software) rather than ER_BULLET_HARDWARE_OPENGL --
+    # the hardware renderer returned None mid-session (crashing the whole
+    # live demo) right when several new bodies were being created in the
+    # same frame, likely a transient GPU/driver hiccup, and measured even
+    # slower than TinyRenderer on this larger/denser environment anyway
+    # (~250ms vs ~115-180ms) -- not a viable alternative here. Both
+    # renderers' cost on this scene comes from its complexity (69 extra
+    # obstacle bodies, a 36k-vertex dog mesh), not output resolution --
+    # shrinking ONBOARD_CAM_WIDTH/HEIGHT barely helped (172ms at 424x240
+    # vs 114ms at 128x96). Since neither renderer is fast enough to call
+    # every simulation step without stalling keyboard responsiveness, the
+    # real fix is in run_live: only call this every few steps, not every
+    # one (see ONBOARD_RENDER_EVERY_N_STEPS).
+    result = p.getCameraImage(
         ONBOARD_CAM_WIDTH, ONBOARD_CAM_HEIGHT, viewMatrix=view_matrix, projectionMatrix=proj_matrix,
-        renderer=p.ER_BULLET_HARDWARE_OPENGL,
+        renderer=p.ER_TINY_RENDERER,
     )
+    if result is None:
+        return np.zeros((ONBOARD_CAM_HEIGHT, ONBOARD_CAM_WIDTH, 3), dtype=np.uint8)
+    _, _, rgb, _, _ = result
     rgb = np.reshape(rgb, (ONBOARD_CAM_HEIGHT, ONBOARD_CAM_WIDTH, 4))[:, :, :3].astype(np.uint8)
     return rgb[:, :, ::-1]  # RGB -> BGR for cv2
 
@@ -383,6 +534,7 @@ def run_live(sim, husky, pet_id):
     step_i = 0
     fail_message_id = None
     fail_message_expire_step = -1
+    onboard_frame = render_onboard_camera(sim.pos, sim.heading_deg, onboard_pan_deg, onboard_tilt_deg)
 
     print("Live window running.")
     print("  - Arrow keys move the pet (dog model) while SEARCHING.")
@@ -404,6 +556,7 @@ def run_live(sim, husky, pet_id):
 
     try:
         while p.isConnected():
+            frame_start = time.time()
             events = p.getKeyboardEvents()
 
             if events.get(KEY_A, 0) & p.KEY_IS_DOWN:
@@ -494,12 +647,18 @@ def run_live(sim, husky, pet_id):
                 _status_label(sim.fsm.state.name), STATUS_TEXT_POS, textColorRGB=[1, 1, 1], textSize=1.5,
             )
 
-            onboard_frame = render_onboard_camera(sim.pos, sim.heading_deg, onboard_pan_deg, onboard_tilt_deg)
+            # Expensive (~115-180ms on this scene) regardless of renderer --
+            # only re-rendered every Nth step so it doesn't stall keyboard
+            # responsiveness in between; the window just keeps showing the
+            # last frame otherwise. See ONBOARD_RENDER_EVERY_N_STEPS.
+            if step_i % ONBOARD_RENDER_EVERY_N_STEPS == 0:
+                onboard_frame = render_onboard_camera(sim.pos, sim.heading_deg, onboard_pan_deg, onboard_tilt_deg)
             cv2.imshow(ONBOARD_CAM_WINDOW_NAME, onboard_frame)
             cv2.waitKey(1)
 
             p.stepSimulation()
-            time.sleep(DT)
+            elapsed = time.time() - frame_start
+            time.sleep(max(0.0, DT - elapsed))
             step_i += 1
     except KeyboardInterrupt:
         pass
@@ -512,14 +671,18 @@ def run_live(sim, husky, pet_id):
 
 
 def run_headless_to_gif(sim, husky, pet_id, save_path, max_steps):
-    view_matrix = p.computeViewMatrixFromYawPitchRoll(
-        cameraTargetPosition=CAMERA_TARGET, distance=CAMERA_DISTANCE, yaw=CAMERA_YAW, pitch=CAMERA_PITCH,
-        roll=0, upAxisIndex=2,
-    )
+    # Tracks the rover's live position each frame, same as run_live's camera
+    # -- a static wide shot doesn't work well at this environment's scale
+    # (80x60m), since the rover/pet would be tiny specks from far enough
+    # away to see the whole field in one static frame.
     width, height = 960, 540
     proj_matrix = p.computeProjectionMatrixFOV(fov=55, aspect=width / height, nearVal=0.1, farVal=100.0)
 
     def capture():
+        view_matrix = p.computeViewMatrixFromYawPitchRoll(
+            cameraTargetPosition=[sim.pos[0], sim.pos[1], CAMERA_LOOK_AT_Z], distance=CAMERA_DISTANCE,
+            yaw=CAMERA_YAW, pitch=CAMERA_PITCH, roll=0, upAxisIndex=2,
+        )
         _, _, rgb, _, _ = p.getCameraImage(
             width, height, viewMatrix=view_matrix, projectionMatrix=proj_matrix, renderer=p.ER_TINY_RENDERER,
         )
@@ -550,9 +713,21 @@ def run_headless_to_gif(sim, husky, pet_id, save_path, max_steps):
 
     print(f"Final FSM state: {sim.fsm.state.name}, pos: {sim.pos}")
 
-    from PIL import Image
-    images = [Image.fromarray(f, mode="RGB") for f in frames]
-    images[0].save(save_path, save_all=True, append_images=images[1:], duration=40, loop=0)
+    if save_path.lower().endswith(".gif"):
+        from PIL import Image
+        images = [Image.fromarray(f, mode="RGB") for f in frames]
+        images[0].save(save_path, save_all=True, append_images=images[1:], duration=40, loop=0, optimize=True)
+    else:
+        # MP4 by default -- GIF's 256-colors-per-frame palette compresses
+        # this content (continuous camera motion over a lit, textured 3D
+        # scene) very poorly: a ~160-frame GIF of this environment came out
+        # to 30-55MB. MP4 (via cv2's built-in FFMPEG, no separate ffmpeg
+        # binary needed) is both far smaller and higher quality for this.
+        import cv2
+        writer = cv2.VideoWriter(save_path, cv2.VideoWriter_fourcc(*"mp4v"), 25, (width, height))
+        for frame in frames:
+            writer.write(frame[:, :, ::-1])  # RGB -> BGR for cv2
+        writer.release()
     print(f"Saved animation to {save_path}")
 
 
