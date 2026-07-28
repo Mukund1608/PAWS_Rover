@@ -233,7 +233,9 @@ This is the recommended first build target, since it's the piece everything else
 
 ## Git workflow (read this first when resuming)
 
-`main` is kept demo-ready at all times — a teammate also pushes to it directly, and it should always reflect a working, presentable state. New feature work happens on branches, merged back once verified. **Currently active: `feature/autonomous-search`**, pushed to `origin/feature/autonomous-search`. Check `git branch --show-current` on resume; don't assume you're on `main`.
+`main` is kept demo-ready at all times — a teammate also pushes to it directly, and it should always reflect a working, presentable state. New feature work happens on branches, merged back once verified. Check `git branch --show-current` on resume; don't assume you're on `main`.
+
+**Currently active: `feature/satellite-view`**, branched off the tip of `feature/autonomous-search` (so it contains both the autonomous-search commit and the satellite-view commit stacked on top) — **not yet pushed to origin**. Your explicit plan, so this doesn't get re-derived wrong later: `feature/autonomous-search` is being set aside for now rather than merged immediately ("we will come back to it after"); pet wandering and further integration work continues on `feature/satellite-view` next, per your instruction to do "pet wandering and other integrations in that" branch.
 
 ## Picking this back up (most recent session)
 
