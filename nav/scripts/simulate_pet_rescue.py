@@ -16,6 +16,12 @@ mouse/trackpad drag -- this replaces the native mouse-orbit control (the
 script re-asserts its own tracked camera pose every frame, so mouse drags
 get overridden), by request since mouse/trackpad control wasn't reliable.
 
+In --live mode, two extra windows run alongside the main 3rd-person view:
+the rover's onboard camera feed, and a fixed satellite/GPS-style overhead
+view of the whole mission area (doesn't track the rover) showing the
+autonomous sweep's coverage trail (yellow) and the route to the pet once
+found (blue).
+
 Drives the real paws_nav stack -- MissionFSM for INITIALIZING/SEARCHING/
 APPROACHING/COMFORTING, path_planning.plan_path (A*) for the route around
 the obstacle field, heading_controller.compute_motor_commands for steering
@@ -268,6 +274,27 @@ ONBOARD_CAM_FAR = 50.0
 ONBOARD_CAM_HEIGHT_ABOVE_BASE = 0.35
 ONBOARD_CAM_FORWARD_OFFSET_M = 0.35
 ONBOARD_CAM_WINDOW_NAME = "Rover Onboard Camera"
+
+# Satellite/GPS-style overhead view: a third live window, fixed over the
+# whole BOUNDS area rather than tracking the rover (unlike the 3rd-person
+# and onboard cameras) -- a real top-down render of the actual scene, not
+# a separate schematic map, so trail markers and planned-path markers
+# (already drawn as pybullet bodies) show up here for free.
+SATELLITE_CAM_WIDTH = 640
+SATELLITE_CAM_HEIGHT = 480
+# Fixed altitude, paired with SATELLITE_CAM_FOV_DEG so the full 80x60m
+# BOUNDS fits in frame with ~10% margin on both axes: at 80m altitude and
+# a 45deg vertical FOV, visible ground is ~88.4m wide x 66.3m tall.
+SATELLITE_CAM_HEIGHT_M = 80.0
+SATELLITE_CAM_FOV_DEG = 45.0
+SATELLITE_CAM_NEAR = 1.0
+SATELLITE_CAM_FAR = 150.0
+SATELLITE_VIEW_WINDOW_NAME = "Satellite View"
+# Same reasoning as ONBOARD_RENDER_EVERY_N_STEPS -- a full-scene render
+# costs ~115-180ms regardless of window size, so it's throttled rather
+# than called every simulation step.
+SATELLITE_RENDER_EVERY_N_STEPS = 5
+SATELLITE_CENTER = ((BOUNDS[0][0] + BOUNDS[1][0]) / 2.0, (BOUNDS[0][1] + BOUNDS[1][1]) / 2.0)
 
 KEY_W = ord("w")
 KEY_A = ord("a")
@@ -570,12 +597,26 @@ def build_world():
         basePosition=[INITIAL_PET_POS[0], INITIAL_PET_POS[1], PET_GROUND_Z],
     )
 
+    # Ground marker under the dog -- from the satellite view's ~80m
+    # overhead altitude, the dog mesh's actual top-down silhouette (its
+    # back, only ~0.3m wide) is essentially invisible. This flat disc
+    # tracks the pet's position the same way the mesh does (see
+    # set_pet_pose) and gives it a legible, unmistakable "you are here"
+    # footprint from directly above, without changing the model itself
+    # (which is already sized for the 3rd-person/onboard views).
+    pet_marker_vis = p.createVisualShape(p.GEOM_CYLINDER, radius=0.5, length=0.06, rgbaColor=[0.95, 0.1, 0.75, 0.9])
+    pet_marker_id = p.createMultiBody(
+        baseMass=0, baseVisualShapeIndex=pet_marker_vis,
+        basePosition=[INITIAL_PET_POS[0], INITIAL_PET_POS[1], 0.03],
+    )
+
     husky = p.loadURDF("husky/husky.urdf", basePosition=[ROVER_START[0], ROVER_START[1], HUSKY_SPAWN_Z])
-    return husky, pet_id
+    return husky, pet_id, pet_marker_id
 
 
-def set_pet_pose(pet_id, pos):
+def set_pet_pose(pet_id, pet_marker_id, pos):
     p.resetBasePositionAndOrientation(pet_id, [pos[0], pos[1], PET_GROUND_Z], [0, 0, 0, 1])
+    p.resetBasePositionAndOrientation(pet_marker_id, [pos[0], pos[1], 0.03], [0, 0, 0, 1])
 
 
 def render_onboard_camera(rover_pos, heading_deg, pan_deg=0.0, tilt_deg=0.0):
@@ -629,6 +670,36 @@ def render_onboard_camera(rover_pos, heading_deg, pan_deg=0.0, tilt_deg=0.0):
     return rgb[:, :, ::-1]  # RGB -> BGR for cv2
 
 
+def render_satellite_view():
+    """Render a fixed top-down view spanning the whole BOUNDS area, like a
+    satellite/GPS map. Unlike the onboard and 3rd-person cameras, this
+    doesn't track the rover -- it stays framed on the whole mission area
+    so overall search coverage and rover/pet position are visible at a
+    glance. It's a real render of the actual scene (same approach as
+    render_onboard_camera), not a separate schematic, so trail markers
+    (yellow while sweeping, blue while approaching -- see
+    TRAIL_COLOR_SEARCH/TRAIL_COLOR_APPROACH) and the drawn planned-path
+    markers show up here automatically since they're real pybullet bodies.
+    """
+    view_matrix = p.computeViewMatrixFromYawPitchRoll(
+        cameraTargetPosition=[SATELLITE_CENTER[0], SATELLITE_CENTER[1], 0.0],
+        distance=SATELLITE_CAM_HEIGHT_M, yaw=0, pitch=-89.9, roll=0, upAxisIndex=2,
+    )
+    proj_matrix = p.computeProjectionMatrixFOV(
+        fov=SATELLITE_CAM_FOV_DEG, aspect=SATELLITE_CAM_WIDTH / SATELLITE_CAM_HEIGHT,
+        nearVal=SATELLITE_CAM_NEAR, farVal=SATELLITE_CAM_FAR,
+    )
+    result = p.getCameraImage(
+        SATELLITE_CAM_WIDTH, SATELLITE_CAM_HEIGHT, viewMatrix=view_matrix, projectionMatrix=proj_matrix,
+        renderer=p.ER_TINY_RENDERER,
+    )
+    if result is None:
+        return np.zeros((SATELLITE_CAM_HEIGHT, SATELLITE_CAM_WIDTH, 3), dtype=np.uint8)
+    _, _, rgb, _, _ = result
+    rgb = np.reshape(rgb, (SATELLITE_CAM_HEIGHT, SATELLITE_CAM_WIDTH, 4))[:, :, :3].astype(np.uint8)
+    return rgb[:, :, ::-1]  # RGB -> BGR for cv2
+
+
 def draw_planned_path(path):
     marker_vis = p.createVisualShape(p.GEOM_CYLINDER, radius=0.08, length=0.05, rgbaColor=[1.0, 0.8, 0.0, 0.8])
     return [
@@ -637,8 +708,12 @@ def draw_planned_path(path):
     ]
 
 
-def drop_trail_marker(pos):
-    marker_vis = p.createVisualShape(p.GEOM_SPHERE, radius=0.06, rgbaColor=[0.1, 0.3, 0.9, 0.9])
+TRAIL_COLOR_SEARCH = [0.95, 0.85, 0.2, 0.85]  # yellow -- autonomous sweep coverage
+TRAIL_COLOR_APPROACH = [0.1, 0.3, 0.9, 0.9]  # blue -- route to the pet, unchanged from before
+
+
+def drop_trail_marker(pos, color=TRAIL_COLOR_APPROACH):
+    marker_vis = p.createVisualShape(p.GEOM_SPHERE, radius=0.06, rgbaColor=color)
     return p.createMultiBody(baseMass=0, baseVisualShapeIndex=marker_vis, basePosition=[pos[0], pos[1], 0.1])
 
 
@@ -661,12 +736,13 @@ def _status_label(sim):
     }.get(state_name, state_name)
 
 
-def run_live(sim, husky, pet_id):
+def run_live(sim, husky, pet_id, pet_marker_id):
     import time
 
     import cv2
 
     cv2.namedWindow(ONBOARD_CAM_WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+    cv2.namedWindow(SATELLITE_VIEW_WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
 
     camera_yaw = CAMERA_YAW
     camera_pitch = CAMERA_PITCH
@@ -691,6 +767,7 @@ def run_live(sim, husky, pet_id):
     fail_message_id = None
     fail_message_expire_step = -1
     onboard_frame = render_onboard_camera(sim.pos, sim.heading_deg, onboard_pan_deg, onboard_tilt_deg)
+    satellite_frame = render_satellite_view()
 
     print("Live window running.")
     print("  - Rover autonomously sweeps the field until the pet is found or SPACE is pressed.")
@@ -700,6 +777,7 @@ def run_live(sim, husky, pet_id):
     print("  - WASD orbits/tilts the 3rd-person camera, Z/X zooms in/out (tracks the rover).")
     print(f"  - '{ONBOARD_CAM_WINDOW_NAME}' window shows the rover's onboard camera feed.")
     print("  - IJKL pans/tilts the onboard camera itself, independent of the rover's heading.")
+    print(f"  - '{SATELLITE_VIEW_WINDOW_NAME}' window shows a fixed overhead view of the whole mission area.")
     print("  - Ctrl+C to exit.")
     # Manual rising-edge detection off KEY_IS_DOWN instead of trusting
     # p.KEY_WAS_TRIGGERED -- on this machine WAS_TRIGGERED appears to fire
@@ -746,7 +824,7 @@ def run_live(sim, husky, pet_id):
                 path_drawn = False
                 sim = PetRescueSim()
                 pet_pos = np.array(INITIAL_PET_POS, dtype=float)
-                set_pet_pose(pet_id, pet_pos)
+                set_pet_pose(pet_id, pet_marker_id, pet_pos)
                 set_husky_pose(husky, sim.pos, sim.heading_deg)
                 if fail_message_id is not None:
                     p.removeUserDebugItem(fail_message_id)
@@ -766,7 +844,7 @@ def run_live(sim, husky, pet_id):
                 if np.any(move):
                     pet_pos = pet_pos + move * PET_MOVE_SPEED_MPS * DT
                     pet_pos = np.clip(pet_pos, BOUNDS[0], BOUNDS[1])
-                    set_pet_pose(pet_id, pet_pos)
+                    set_pet_pose(pet_id, pet_marker_id, pet_pos)
 
             # Checked every frame regardless of state (not just while
             # SEARCHING) so a press while already APPROACHING/COMFORTING
@@ -797,8 +875,11 @@ def run_live(sim, husky, pet_id):
 
             sim.step()
             set_husky_pose(husky, sim.pos, sim.heading_deg)
-            if sim.fsm.state.name == "APPROACHING" and step_i % TRAIL_MARKER_EVERY_N_STEPS == 0:
-                marker_ids.append(drop_trail_marker(sim.pos))
+            if step_i % TRAIL_MARKER_EVERY_N_STEPS == 0:
+                if sim.fsm.state.name == "APPROACHING":
+                    marker_ids.append(drop_trail_marker(sim.pos, TRAIL_COLOR_APPROACH))
+                elif sim.fsm.state.name == "SEARCHING" and not sim.search_exhausted:
+                    marker_ids.append(drop_trail_marker(sim.pos, TRAIL_COLOR_SEARCH))
 
             # Re-applied every frame (not just on camera_changed) since the
             # look-at target tracks the rover's live position as it moves.
@@ -816,6 +897,9 @@ def run_live(sim, husky, pet_id):
             if step_i % ONBOARD_RENDER_EVERY_N_STEPS == 0:
                 onboard_frame = render_onboard_camera(sim.pos, sim.heading_deg, onboard_pan_deg, onboard_tilt_deg)
             cv2.imshow(ONBOARD_CAM_WINDOW_NAME, onboard_frame)
+            if step_i % SATELLITE_RENDER_EVERY_N_STEPS == 0:
+                satellite_frame = render_satellite_view()
+            cv2.imshow(SATELLITE_VIEW_WINDOW_NAME, satellite_frame)
             cv2.waitKey(1)
 
             p.stepSimulation()
@@ -863,8 +947,11 @@ def run_headless_to_gif(sim, husky, pet_id, save_path, max_steps):
 
         sim.step()
         set_husky_pose(husky, sim.pos, sim.heading_deg)
-        if sim.fsm.state.name == "APPROACHING" and i % TRAIL_MARKER_EVERY_N_STEPS == 0:
-            drop_trail_marker(sim.pos)
+        if i % TRAIL_MARKER_EVERY_N_STEPS == 0:
+            if sim.fsm.state.name == "APPROACHING":
+                drop_trail_marker(sim.pos, TRAIL_COLOR_APPROACH)
+            elif sim.fsm.state.name == "SEARCHING" and not sim.search_exhausted:
+                drop_trail_marker(sim.pos, TRAIL_COLOR_SEARCH)
 
         frames.append(capture())
 
@@ -896,12 +983,21 @@ def run_headless_to_gif(sim, husky, pet_id, save_path, max_steps):
 def run(save_path=None, live=False, max_steps=1500):
     p.connect(p.GUI if live else p.DIRECT)
     p.setGravity(0, 0, -9.8)
+    if live:
+        # The GUI's own built-in RGB/depth/segmentation preview panel
+        # mirrors whatever image getCameraImage() last captured -- with
+        # both the onboard and satellite feeds calling it, that panel
+        # flickered between the two every render cycle. Disabled since
+        # both feeds already have their own dedicated cv2 windows.
+        p.configureDebugVisualizer(p.COV_ENABLE_RGB_BUFFER_PREVIEW, 0)
+        p.configureDebugVisualizer(p.COV_ENABLE_DEPTH_BUFFER_PREVIEW, 0)
+        p.configureDebugVisualizer(p.COV_ENABLE_SEGMENTATION_MARK_PREVIEW, 0)
 
     sim = PetRescueSim()
-    husky, pet_id = build_world()
+    husky, pet_id, pet_marker_id = build_world()
 
     if live:
-        run_live(sim, husky, pet_id)
+        run_live(sim, husky, pet_id, pet_marker_id)
     else:
         run_headless_to_gif(sim, husky, pet_id, save_path, max_steps)
 
