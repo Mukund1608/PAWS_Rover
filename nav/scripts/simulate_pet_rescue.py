@@ -2,13 +2,15 @@
 with trees and rocks (lawnmower.py's boustrophedon pattern, each leg routed
 around obstacles via path_planning.plan_path) until it "hears" a pet (you
 press SPACE at any point to interrupt the search early), then plans the
-best path to it and drives there. In --live mode, use the arrow keys to
-move the pet to wherever you want before triggering -- the rover reads the
-pet's current position at trigger time, so moving it to different spots
-demonstrates the path planner adapting to different cases in one session.
-Press R at any time to fully reset (rover, pet, and mission state all back
-to their starting positions, including a fresh search) without restarting
-the script.
+best path to it and drives there. In --live mode, the pet wanders on its
+own around the search area (also routed around obstacles via plan_path,
+not a raw random walk) -- arrow keys override that and move it to wherever
+you want instead, for as long as a key is held; the rover reads the pet's
+current position at trigger time, so moving it (or just waiting for it to
+wander) to different spots demonstrates the path planner adapting to
+different cases in one session. Press R at any time to fully reset (rover,
+pet, and mission state all back to their starting positions, including a
+fresh search) without restarting the script.
 
 The camera is keyboard-controlled (WASD to orbit/tilt, Z/X to zoom) and
 automatically tracks the rover's position, rather than relying on
@@ -37,8 +39,9 @@ stands in for whatever would trigger MissionEvent.TARGET_DETECTED for real
 Requires the paws_sim3d conda env (pybullet has no macOS wheels on PyPI;
 see nav/CHECKPOINT.md):
 
-Live, interactive (arrow keys move the pet, SPACE triggers, R resets,
-WASD/Z/X control the camera, IJKL pans/tilts the onboard camera):
+Live, interactive (pet wanders on its own, arrow keys override it, SPACE
+triggers, R resets, WASD/Z/X control the camera, IJKL pans/tilts the
+onboard camera):
 
     conda run -n paws_sim3d python scripts/simulate_pet_rescue.py --live
 
@@ -367,6 +370,88 @@ def play_pet_sound():
     except (FileNotFoundError, OSError):
         pass
     print("*** WOOF WOOF *** (pet sound triggered)")
+
+
+# Pet wandering (--live only -- headless --save keeps the pet fixed at
+# INITIAL_PET_POS, same as before, since a recorded demo doesn't benefit
+# from it). Slower than the rover -- an ambling pace, not a chase.
+PET_WANDER_SPEED_MPS = 1.2
+PET_WANDER_WAYPOINT_TOLERANCE_M = 0.4  # loose is fine, this is cosmetic movement, not a rover with a turning-radius constraint
+# Smaller than the rover's INFLATION_M (1.0) -- the pet doesn't need the
+# rover's cornering/turning-radius margin, just enough clearance to read
+# as walking around a trunk/canopy rather than through it.
+PET_WANDER_INFLATION_M = 0.5
+PET_WANDER_MIN_LEG_LENGTH_M = 0.5
+PET_WANDER_RETARGET_ATTEMPTS = 50  # rejection-sampling cap when picking a new random wander target
+
+
+class PetWanderer:
+    """Autonomous wander behavior for the pet, confined to
+    SEARCH_AREA_BOUNDS (the same forest the autonomous sweep covers, so
+    the pet stays findable) and routed around obstacles via the same
+    path_planning.plan_path A* the rover itself uses -- not a raw random
+    walk -- so it never wanders through a tree/rock and never ends up
+    somewhere trigger_pet_sound can't reach. Arrow keys can still
+    override it directly (see run_live): holding one moves the pet
+    manually and cancels the current wander path, so the next release
+    picks a fresh target from wherever it was left, same demo flexibility
+    as before wandering existed.
+    """
+
+    def __init__(self, start_pos):
+        self.pos = np.array(start_pos, dtype=float)
+        self._rng = np.random.default_rng()
+        self.path = None
+        self.wp_idx = 1
+        self._pick_new_target()
+
+    def _pick_new_target(self):
+        for _ in range(PET_WANDER_RETARGET_ATTEMPTS):
+            candidate = (
+                self._rng.uniform(SEARCH_AREA_BOUNDS[0][0], SEARCH_AREA_BOUNDS[1][0]),
+                self._rng.uniform(SEARCH_AREA_BOUNDS[0][1], SEARCH_AREA_BOUNDS[1][1]),
+            )
+            if any(
+                np.hypot(candidate[0] - o.center[0], candidate[1] - o.center[1]) < o.radius_m + PET_WANDER_INFLATION_M
+                for o in OBSTACLES
+            ):
+                continue
+            try:
+                path = _drop_short_segments(
+                    plan_path(tuple(self.pos), candidate, SEARCH_AREA_BOUNDS, CELL_SIZE_M, OBSTACLES, PET_WANDER_INFLATION_M),
+                    min_length_m=PET_WANDER_MIN_LEG_LENGTH_M,
+                )
+            except ValueError:
+                continue
+            self.path = path
+            self.wp_idx = 1 if len(path) > 1 else 0
+            return
+        # No valid target found in PET_WANDER_RETARGET_ATTEMPTS tries --
+        # extremely unlikely at this obstacle density/area, but step()
+        # just retries next call rather than getting stuck raising.
+        self.path = None
+
+    def cancel(self):
+        """Drop the current path -- called on manual (arrow-key) override
+        so the pet doesn't try to resume a stale route once released."""
+        self.path = None
+
+    def step(self, dt):
+        if self.path is None or self.wp_idx >= len(self.path):
+            self._pick_new_target()
+            if self.path is None:
+                return
+        target_wp = self.path[self.wp_idx]
+        delta = target_wp - self.pos
+        dist = np.linalg.norm(delta)
+        if dist <= PET_WANDER_WAYPOINT_TOLERANCE_M:
+            if self.wp_idx < len(self.path) - 1:
+                self.wp_idx += 1
+            else:
+                self._pick_new_target()
+            return
+        step_dist = min(PET_WANDER_SPEED_MPS * dt, dist)
+        self.pos = self.pos + (delta / dist) * step_dist
 
 
 class PetRescueSim:
@@ -730,7 +815,7 @@ def _status_label(sim):
     if state_name == "SEARCHING" and sim.search_exhausted:
         return "SEARCH AREA FULLY COVERED, IDLE -- SPACE still triggers, R resets, WASD/Z/X/IJKL camera"
     return {
-        "SEARCHING": "AUTONOMOUSLY SEARCHING -- arrows move pet, SPACE triggers early, R resets, WASD/Z/X/IJKL camera",
+        "SEARCHING": "AUTONOMOUSLY SEARCHING -- pet wanders, arrows override it, SPACE triggers early, R resets, WASD/Z/X/IJKL camera",
         "APPROACHING": "APPROACHING pet -- R resets, WASD/Z/X/IJKL camera",
         "COMFORTING": "FOUND THE PET! -- R to reset, WASD/Z/X/IJKL camera",
     }.get(state_name, state_name)
@@ -760,7 +845,7 @@ def run_live(sim, husky, pet_id, pet_marker_id):
     status_text_id = p.addUserDebugText(
         _status_label(sim), STATUS_TEXT_POS, textColorRGB=[1, 1, 1], textSize=1.5,
     )
-    pet_pos = np.array(INITIAL_PET_POS, dtype=float)
+    pet_wanderer = PetWanderer(INITIAL_PET_POS)
     marker_ids = []
     path_drawn = False
     step_i = 0
@@ -771,7 +856,8 @@ def run_live(sim, husky, pet_id, pet_marker_id):
 
     print("Live window running.")
     print("  - Rover autonomously sweeps the field until the pet is found or SPACE is pressed.")
-    print("  - Arrow keys move the pet (dog model) while SEARCHING.")
+    print("  - Pet wanders on its own around the search area while SEARCHING.")
+    print("  - Arrow keys override the pet's wandering and move it manually while held.")
     print("  - SPACE interrupts the search early and sends the rover straight to the pet.")
     print("  - R resets everything (rover, pet, mission state, and the search) at any time.")
     print("  - WASD orbits/tilts the 3rd-person camera, Z/X zooms in/out (tracks the rover).")
@@ -823,8 +909,8 @@ def run_live(sim, husky, pet_id, pet_marker_id):
                 marker_ids = []
                 path_drawn = False
                 sim = PetRescueSim()
-                pet_pos = np.array(INITIAL_PET_POS, dtype=float)
-                set_pet_pose(pet_id, pet_marker_id, pet_pos)
+                pet_wanderer = PetWanderer(INITIAL_PET_POS)
+                set_pet_pose(pet_id, pet_marker_id, pet_wanderer.pos)
                 set_husky_pose(husky, sim.pos, sim.heading_deg)
                 if fail_message_id is not None:
                     p.removeUserDebugItem(fail_message_id)
@@ -842,9 +928,20 @@ def run_live(sim, husky, pet_id, pet_marker_id):
                 if events.get(p.B3G_LEFT_ARROW, 0) & p.KEY_IS_DOWN:
                     move[0] -= 1
                 if np.any(move):
-                    pet_pos = pet_pos + move * PET_MOVE_SPEED_MPS * DT
-                    pet_pos = np.clip(pet_pos, BOUNDS[0], BOUNDS[1])
-                    set_pet_pose(pet_id, pet_marker_id, pet_pos)
+                    # Manual override -- cancels the current wander path so
+                    # the next release picks a fresh target from wherever
+                    # the pet was left, instead of resuming a stale route.
+                    # Clipped to SEARCH_AREA_BOUNDS (not the full BOUNDS)
+                    # so a manual move can never leave the pet somewhere
+                    # PetWanderer's own planning (also SEARCH_AREA_BOUNDS)
+                    # would immediately fail to route from once released.
+                    pet_wanderer.cancel()
+                    pet_wanderer.pos = np.clip(
+                        pet_wanderer.pos + move * PET_MOVE_SPEED_MPS * DT, SEARCH_AREA_BOUNDS[0], SEARCH_AREA_BOUNDS[1]
+                    )
+                else:
+                    pet_wanderer.step(DT)
+                set_pet_pose(pet_id, pet_marker_id, pet_wanderer.pos)
 
             # Checked every frame regardless of state (not just while
             # SEARCHING) so a press while already APPROACHING/COMFORTING
@@ -853,7 +950,7 @@ def run_live(sim, husky, pet_id, pet_marker_id):
             space_down = bool(events.get(SPACEBAR, 0) & p.KEY_IS_DOWN)
             if space_down and not space_was_down:
                 if sim.fsm.state.name == "SEARCHING":
-                    ok, message = sim.trigger_pet_sound(pet_pos)
+                    ok, message = sim.trigger_pet_sound(pet_wanderer.pos)
                     if not ok and message:
                         if fail_message_id is not None:
                             p.removeUserDebugItem(fail_message_id)
