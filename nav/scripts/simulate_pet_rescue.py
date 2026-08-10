@@ -55,9 +55,11 @@ if you specifically need one anyway:
 """
 
 import argparse
+import base64
 import os
 import subprocess
 import sys
+import time
 
 import numpy as np
 import pybullet as p
@@ -67,10 +69,12 @@ NAV_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, NAV_DIR)
 sys.stdout.reconfigure(line_buffering=True)  # so prints show up immediately even when piped (e.g. through grep)
 
+from paws_nav.gps_utils import enu_to_latlon
 from paws_nav.heading_controller import compute_motor_commands, wrap_to_180
 from paws_nav.lawnmower import generate_lawnmower_path
 from paws_nav.mission_fsm import MissionEvent, MissionFSM, Target
 from paws_nav.path_planning import CircleObstacle, plan_path
+from paws_nav.visual_servo import Detection, compute_target_bearing
 
 # BOUNDS is the full legal-movement world (matches the original larger
 # environment -- the pet can still be dragged anywhere in here via arrow
@@ -222,6 +226,27 @@ DT = 0.1
 WAYPOINT_TOLERANCE_M = 0.3
 SAFE_STOP_DISTANCE_M = 2.5  # how close the rover gets to the pet before stopping -- not on top of it
 
+# Manual override (dashboard MANUAL OVERRIDE panel). FORWARD/BACKWARD/
+# STOP are "sticky" -- a command stays in effect (continuous movement
+# every sim step) until a different command arrives, since the
+# dashboard buttons are simple click events (see script.js), not
+# held-key/mousedown-mouseup pairs, and continuous drive-until-told-
+# otherwise is the expected behavior for those. Reuses the autonomous
+# rover's own speed so manual driving feels consistent with autonomous
+# driving, not a separate slower "creep" mode.
+MANUAL_MOVE_SPEED_MPS = SIM_SPEED_MPS
+# LEFT/RIGHT are NOT sticky -- a single bounded turn per click, applied
+# once. First built sticky (continuous rotation until a different
+# command arrived), matching FORWARD/BACKWARD -- live-tested and found
+# to be the wrong call specifically for turning: clicking LEFT once and
+# having the rover spin indefinitely (only stoppable by another click)
+# reads as broken, not "still turning," the way continuous forward
+# motion does. A bounded nudge per click is what "turn left" actually
+# means for a one-shot button.
+MANUAL_TURN_STEP_DEG = 30.0
+MANUAL_COMMANDS = {"FORWARD", "BACKWARD", "STOP"}
+MANUAL_TURN_COMMANDS = {"LEFT", "RIGHT"}
+
 HUSKY_SPAWN_Z = 0.15
 TRAIL_MARKER_EVERY_N_STEPS = 8
 # render_onboard_camera costs ~115-180ms on this scene regardless of
@@ -329,6 +354,148 @@ FAIL_MESSAGE_DURATION_STEPS = 30  # ~3s at DT=0.1
 SPACEBAR = 32
 RESET_KEY = ord("r")
 
+# Dashboard bridge (--dashboard-url, --live only): this sim connects to
+# Samantha's Flask-SocketIO dashboard server as a python-socketio Client
+# and emits real telemetry into it, replacing her simulated_rover_worker
+# placeholder (disabled server-side via PAWS_FAKE_TELEMETRY, see app.py).
+# Matches her dashboard's own placeholder GPS origin so the map centers
+# on the same real-world spot -- our ENU (0,0) isn't literally her
+# starting marker (ROVER_START is a few meters off), which is fine at
+# real-world map scale.
+DASHBOARD_GPS_ORIGIN = (42.3868, -72.5301)
+# ~1 update/second at DT=0.1s -- matches Samantha's original worker's
+# cadence (socketio.sleep(1)) and the map's 0.5s pan animation; the sim
+# itself still steps at full DT, this only throttles what's sent out.
+DASHBOARD_EMIT_EVERY_N_STEPS = 10
+# Fields we have no real sensor/model for yet (no hardware, no battery
+# model, etc.) -- sent as fixed placeholders so telemetry_update doesn't
+# leave them blank now that Samantha's random worker is disabled. Same
+# spirit as her original placeholders, just static instead of randomized
+# since a flickering fake number reads worse than a steady honest one.
+DASHBOARD_PLACEHOLDER_TELEMETRY = {
+    "battery": 90.0,
+    "signal": 85,
+    "temperature": 25.0,
+    "ultrasonic": 1.5,
+    "ambient_light": 70,
+    "water_ml": 150,
+    "distress_score": 0,
+}
+
+# Human-readable mission_event messages for FSM state transitions we
+# expect to see in this demo. Falls back to a generic message for any
+# transition not listed here (e.g. states this demo's FSM never reaches).
+DASHBOARD_TRANSITION_MESSAGES = {
+    ("SEARCHING", "APPROACHING"): "Target detected -- approaching.",
+    ("APPROACHING", "SEARCHING"): "Target lost -- resuming search.",
+    ("APPROACHING", "COMFORTING"): "Reached the pet.",
+}
+
+
+def connect_dashboard(url):
+    """Connect to the dashboard as a Socket.IO client. Non-fatal on
+    failure -- the PyBullet demo should still run standalone if the
+    dashboard isn't up (e.g. testing without it, or it crashed).
+    """
+    import socketio
+
+    sio = socketio.Client()
+    try:
+        sio.connect(url, wait_timeout=5)
+        print(f"Connected to dashboard at {url}")
+        return sio
+    except Exception as e:
+        print(f"Could not connect to dashboard at {url} ({e}) -- continuing without it")
+        return None
+
+
+def emit_dashboard_telemetry(sio, sim, speed_mps, fusion_confidence=0.0):
+    lat, lon = enu_to_latlon(sim.pos[0], sim.pos[1], *DASHBOARD_GPS_ORIGIN)
+    sio.emit("gps_update", {
+        "latitude": float(lat), "longitude": float(lon),
+        "satellites": 9, "hdop": 0.9,
+    })
+    # sim.goal is only set once a target has actually been acquired
+    # (trigger_pet_sound, manual SPACE or auto-triggered) -- None while
+    # SEARCHING, which the dashboard shows as "-- m".
+    distance_to_pet_m = round(float(np.linalg.norm(sim.goal - sim.pos)), 2) if sim.goal is not None else None
+    sio.emit("telemetry_update", {
+        **DASHBOARD_PLACEHOLDER_TELEMETRY,
+        "speed": round(float(speed_mps), 2),
+        "fusion_confidence": round(float(fusion_confidence), 1),
+        "distance_to_pet_m": distance_to_pet_m,
+    })
+
+
+def emit_dashboard_event(sio, from_state, to_state):
+    message = DASHBOARD_TRANSITION_MESSAGES.get((from_state, to_state), f"State changed: {from_state} -> {to_state}")
+    sio.emit("mission_event", {"message": message})
+    sio.emit("mission_update", {"state": to_state})
+
+
+DASHBOARD_FRAME_JPEG_QUALITY = 70  # lower than default (95) -- these go out over a socket every render cycle, size matters more than max fidelity here
+
+
+def emit_dashboard_frame(sio, event_name, frame_bgr):
+    """Encode a BGR frame (same format render_onboard_camera/
+    render_satellite_view already return) as base64 JPEG and emit it.
+    Reuses whatever frame was already rendered this cycle -- no extra
+    PyBullet render call, just an encode + socket send on top of the
+    existing onboard/satellite throttling.
+    """
+    import cv2
+
+    ok, buf = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), DASHBOARD_FRAME_JPEG_QUALITY])
+    if not ok:
+        return
+    sio.emit(event_name, {"jpg": base64.b64encode(buf).decode("ascii")})
+
+
+# Detection (YOLO) does NOT run in this process -- confirmed via direct
+# testing that running YOLO inference here crashes (segfault) as soon as
+# a real cv2 window is showing frames, specific to cv2.imshow + torch in
+# the same process on this machine (unrelated to pybullet -- reproduced
+# with pybullet in headless DIRECT mode with no crash, only broke once a
+# real cv2.imshow window was involved). Detection instead runs in the
+# dashboard's own process (paws-dashboard/app.py's
+# handle_onboard_frame_from_sim), which never touches cv2 windows or
+# pybullet -- see the detection_state/dashboard_sio.on("detection_update")
+# wiring in run_live below for how results come back.
+#
+# How many confident detections while SEARCHING before auto-triggering
+# the same interrupt-and-approach path SPACE already exercises.
+#
+# Originally required a streak (3 detections at 55% confidence, matching
+# Samantha's own dashboard debounce), loosened once to 2/40%, and still
+# didn't fire across 4 real, confirmed "dog" sightings on a live run --
+# dropped to requiring just 1 now. The "consecutive" requirement itself
+# turned out to be the problem, not the specific numbers: the full
+# round trip (sim renders a frame -> network -> detection_worker's YOLO
+# predict -> network back) takes long enough that two genuinely-positive
+# detections rarely land back-to-back before an intervening frame (taken
+# after the dog has already moved out of the narrow 70deg onboard FOV,
+# since the rover keeps moving/turning the whole time) reports "not
+# detected" and resets the streak to 0. A single confident sighting is
+# enough on its own to be a real detection, not a fluke -- the dog/cat
+# class filter in detect_animal() already rejects the misclassifications
+# seen during feasibility testing (e.g. "frisbee" at close range,
+# "horse" at long range), so anything that reaches here already cleared
+# that bar.
+AUTO_TRIGGER_CONSECUTIVE_DETECTIONS = 1
+AUTO_TRIGGER_MIN_CONFIDENCE = 40.0  # percent -- comfortably above YOLO_CONF_THRESHOLD's 35% box-selection floor
+
+# Camera-based maneuvering (APPROACHING only): steer using
+# visual_servo.compute_target_bearing() off the live detection's
+# bounding box instead of the planned A* path's own bearing, whenever a
+# detection has arrived recently enough to trust it's still describing
+# roughly where the pet is right now -- the detection round trip (sim ->
+# network -> detection_worker's YOLO predict() -> network back) isn't
+# instant, so a detection from a second ago could already be stale if
+# the rover or pet has moved meaningfully since. Falls back to the
+# existing (already reliable) A* path-following whenever the pet isn't
+# in frame or the last detection is older than this.
+VISUAL_SERVO_FRESHNESS_S = 1.0
+
 
 def enu_bearing_deg(delta_east, delta_north):
     """Compass bearing (0=N, 90=E) of an ENU displacement -- same
@@ -377,10 +544,18 @@ def play_pet_sound():
 # from it). Slower than the rover -- an ambling pace, not a chase.
 PET_WANDER_SPEED_MPS = 1.2
 PET_WANDER_WAYPOINT_TOLERANCE_M = 0.4  # loose is fine, this is cosmetic movement, not a rover with a turning-radius constraint
-# Smaller than the rover's INFLATION_M (1.0) -- the pet doesn't need the
-# rover's cornering/turning-radius margin, just enough clearance to read
-# as walking around a trunk/canopy rather than through it.
-PET_WANDER_INFLATION_M = 0.5
+# Matches the rover's own INFLATION_M (not a smaller value) -- this is
+# the clearance the pet's own movement uses when picking wander targets,
+# but it's also implicitly a promise that anywhere the pet ends up is
+# reachable by the rover later. A smaller pet-only inflation was tried
+# first and caused a real bug: the pet could end up walking distance
+# from an obstacle but still inside the rover's larger inflated planning
+# margin around it, so trigger_pet_sound (SPACE) would fail with
+# "inside an (inflated) obstacle" even though the pet looked completely
+# clear on screen, right next to the rover. Keeping both inflations
+# equal guarantees any spot the pet can stand at is a spot the rover can
+# actually plan a path to.
+PET_WANDER_INFLATION_M = INFLATION_M
 PET_WANDER_MIN_LEG_LENGTH_M = 0.5
 PET_WANDER_RETARGET_ATTEMPTS = 50  # rejection-sampling cap when picking a new random wander target
 
@@ -464,6 +639,12 @@ class PetRescueSim:
         self.goal = None
         self.wp_idx = 1
         self.done = False
+        # Set by start_return_home() (dashboard RETURN_HOME button, via
+        # run_live's manual-control wiring) -- takes over step() from
+        # whatever the FSM was doing (SEARCHING/APPROACHING), same
+        # "interrupt from wherever the rover currently is" pattern as
+        # trigger_pet_sound, just routing home instead of to the pet.
+        self.manual_return_active = False
 
         # Autonomous search state. search_waypoints are lawnmower coverage
         # milestones (obstacles ignored, per lawnmower.py); each leg
@@ -536,13 +717,55 @@ class PetRescueSim:
             self.heading_deg = enu_bearing_deg(*(self.path[1] - self.path[0]))
         return True, None
 
-    def step(self):
+    def start_return_home(self):
+        """Plan a path back to ROVER_START and take over step() with it,
+        interrupting whatever the rover was doing (SEARCHING or
+        APPROACHING) -- triggered by the dashboard's RETURN_HOME button.
+        Doesn't touch the FSM state itself (still shows SEARCHING/
+        APPROACHING on the dashboard while returning) -- this is a
+        movement override, not a mission-state change; mission_fsm's
+        RETURNING state isn't reachable from here without transitions
+        this demo doesn't define yet.
+
+        Returns (True, None) on success, (False, message) if no path
+        home exists from the current position (e.g. boxed in).
+        """
+        try:
+            path = _drop_short_segments(
+                plan_path(tuple(self.pos), ROVER_START, BOUNDS, CELL_SIZE_M, OBSTACLES, INFLATION_M)
+            )
+        except ValueError as e:
+            print(f"RETURN_HOME failed from {tuple(self.pos)}: {e}")
+            return False, "Can't path home from here"
+
+        self.manual_return_active = True
+        self.path = path
+        self.wp_idx = 1 if len(path) > 1 else 0
+        if len(self.path) > 1:
+            self.heading_deg = enu_bearing_deg(*(self.path[1] - self.path[0]))
+        return True, None
+
+    def step(self, visual_bearing_deg=None):
+        """visual_bearing_deg: a live camera-derived target bearing (see
+        run_live's visual-servo wiring), used instead of the planned
+        A* path's own bearing while APPROACHING and the pet is actually
+        visible in the onboard camera right now. None (the default, and
+        always the case in headless mode, which has no live detection)
+        falls back to following the planned path exactly as before --
+        camera-based maneuvering is additive, not a replacement for the
+        existing path-following, which stays as the fallback whenever
+        the pet drops out of view.
+        """
         if self.done:
+            return
+        if self.manual_return_active:
+            if self._advance_along_path():
+                self.manual_return_active = False
             return
         if self.fsm.state.name == "SEARCHING":
             self._step_searching()
         elif self.fsm.state.name == "APPROACHING":
-            self._step_approaching()
+            self._step_approaching(visual_bearing_deg)
 
     def _step_searching(self):
         if self.search_exhausted or self.path is None:
@@ -551,18 +774,39 @@ class PetRescueSim:
             self.search_leg_idx += 1
             self._plan_next_search_leg()
 
-    def _step_approaching(self):
+    def _step_approaching(self, visual_bearing_deg=None):
         # Check against the true goal every step, not just once we happen
         # to be chasing the final waypoint -- A*'s simplified path often
         # bunches its last couple of waypoints close together near the
         # goal, so by the time wp_idx reaches the last index the rover can
         # already be well inside the safe-stop radius. Checking the actual
         # goal distance directly avoids stopping right on top of the pet.
+        # Deliberately still ground-truth/distance-based, not vision-based
+        # (e.g. bounding-box area) -- this stop condition is already
+        # tested and reliable; camera-based maneuvering only replaces how
+        # the rover *steers* on the way in, not how it decides "arrived".
         if np.linalg.norm(self.goal - self.pos) <= SAFE_STOP_DISTANCE_M:
             self.fsm.handle_event(MissionEvent.TARGET_REACHED)  # -> COMFORTING
             self.done = True
             return
-        self._advance_along_path()
+        if visual_bearing_deg is not None:
+            self._advance_visual(visual_bearing_deg)
+        else:
+            self._advance_along_path()
+
+    def _advance_visual(self, target_bearing_deg):
+        """One kinematic step steering toward a live camera-derived
+        bearing instead of self.path's next waypoint -- doesn't touch
+        self.path/self.wp_idx at all, so if the pet drops out of view
+        again next step, _advance_along_path picks back up from
+        wherever the rover ended up, still working toward the same
+        goal. No separate A* replan needed for this handoff.
+        """
+        left, right = compute_motor_commands(self.heading_deg, target_bearing_deg, BASE_SPEED, KP)
+        self.heading_deg = wrap_to_180(self.heading_deg + (right - left) * TURN_RATE_DEG_PER_CMD)
+        heading_rad = np.radians(self.heading_deg)
+        step_vec = SIM_SPEED_MPS * DT * np.array([np.sin(heading_rad), np.cos(heading_rad)])
+        self.pos = np.clip(self.pos + step_vec, BOUNDS[0], BOUNDS[1])
 
     def _advance_along_path(self):
         """Drive one kinematic step toward self.path[self.wp_idx],
@@ -586,8 +830,24 @@ class PetRescueSim:
         # exactly where the path zigzags around obstacles -- since the
         # next point can be geometrically closer purely because the path
         # bends back, not because the current waypoint was reached.)
+        #
+        # Applied to the *final* waypoint too, not just intermediate ones
+        # (dropped the earlier "and has_next" guard here) -- found via
+        # start_return_home() circling forever a few dozen cm from
+        # ROVER_START: at this speed, one step's travel (0.4m) exceeds
+        # WAYPOINT_TOLERANCE_M (0.3m), and the final waypoint had no
+        # "crossed past" fallback to fall back on the way intermediate
+        # waypoints already did, so it just orbited the goal indefinitely.
+        # Search legs and pet-approach never hit this in the wild: search
+        # legs' final points are open-space sweep targets usually
+        # approached at an angle that lands within tolerance without
+        # needing the fallback, and pet-approach stops on its own
+        # SAFE_STOP_DISTANCE_M check well before ever reaching the
+        # literal final waypoint. RETURN_HOME is the first path in this
+        # codebase that actually needs to converge exactly on a specific
+        # point with no other stopping condition, which is what exposed it.
         should_advance = dist_to_current <= WAYPOINT_TOLERANCE_M
-        if not should_advance and has_next:
+        if not should_advance:
             prev_wp = self.path[self.wp_idx - 1] if self.wp_idx > 0 else self.pos
             segment_dir = target_wp - prev_wp
             if np.dot(segment_dir, segment_dir) > 1e-9:
@@ -810,7 +1070,39 @@ def set_husky_pose(husky, pos, heading_deg):
     p.resetBasePositionAndOrientation(husky, [pos[0], pos[1], HUSKY_SPAWN_Z], quat)
 
 
-def _status_label(sim):
+def apply_manual_command(sim, command):
+    """Apply one step of a sticky manual-drive command (FORWARD/BACKWARD/
+    STOP only -- see apply_manual_turn for LEFT/RIGHT) directly to
+    sim.pos, bypassing the FSM/autonomous path-following entirely -- a
+    raw teleop override, same spirit as the pet's own arrow-key override
+    in PetWanderer. Called instead of sim.step() for as long as manual
+    teleop is active (see run_live).
+    """
+    if command in ("FORWARD", "BACKWARD"):
+        heading_rad = np.radians(sim.heading_deg)
+        step_vec = MANUAL_MOVE_SPEED_MPS * DT * np.array([np.sin(heading_rad), np.cos(heading_rad)])
+        if command == "BACKWARD":
+            step_vec = -step_vec
+        sim.pos = np.clip(sim.pos + step_vec, BOUNDS[0], BOUNDS[1])
+    # STOP: no movement, just don't advance sim.pos.
+
+
+def apply_manual_turn(sim, command):
+    """Apply a single bounded turn (MANUAL_TURN_STEP_DEG) -- one-shot,
+    not sticky. See MANUAL_TURN_STEP_DEG for why LEFT/RIGHT work
+    differently from FORWARD/BACKWARD/STOP here.
+    """
+    if command == "LEFT":
+        sim.heading_deg = wrap_to_180(sim.heading_deg - MANUAL_TURN_STEP_DEG)
+    elif command == "RIGHT":
+        sim.heading_deg = wrap_to_180(sim.heading_deg + MANUAL_TURN_STEP_DEG)
+
+
+def _status_label(sim, manual_active=False):
+    if manual_active:
+        return "MANUAL OVERRIDE ACTIVE -- dashboard controls the rover, R resets, WASD/Z/X/IJKL camera"
+    if sim.manual_return_active:
+        return "RETURNING HOME (manual) -- R resets, WASD/Z/X/IJKL camera"
     state_name = sim.fsm.state.name
     if state_name == "SEARCHING" and sim.search_exhausted:
         return "SEARCH AREA FULLY COVERED, IDLE -- SPACE still triggers, R resets, WASD/Z/X/IJKL camera"
@@ -821,13 +1113,90 @@ def _status_label(sim):
     }.get(state_name, state_name)
 
 
-def run_live(sim, husky, pet_id, pet_marker_id):
+def run_live(sim, husky, pet_id, pet_marker_id, dashboard_url=None):
     import time
 
     import cv2
 
     cv2.namedWindow(ONBOARD_CAM_WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
     cv2.namedWindow(SATELLITE_VIEW_WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+
+    dashboard_sio = connect_dashboard(dashboard_url) if dashboard_url else None
+    dashboard_last_pos = None
+    # Seeded from the sim's actual starting state (SEARCHING) rather than
+    # None, so the very first state-change check doesn't fire a spurious
+    # "State changed: None -> SEARCHING" event -- the dashboard's own UI
+    # already defaults to showing SEARCHING as active.
+    dashboard_last_state = sim.fsm.state.name
+
+    # Detection runs server-side (in the dashboard's own process, on
+    # frames we send it -- see app.py's handle_onboard_frame_from_sim),
+    # not here. Confirmed via direct testing that running YOLO inference
+    # in this process crashes (segfault) as soon as a real cv2 window is
+    # showing frames -- specific to cv2.imshow + torch in the same
+    # process on this machine, unrelated to pybullet. The dashboard
+    # broadcasts detection_update back to every connected client
+    # (browsers and this sim client both), which detection_state below
+    # picks up to decide on auto-triggering AND (once APPROACHING) on
+    # camera-based steering -- see VISUAL_SERVO_FRESHNESS_S below.
+    detection_state = {
+        "latest": {"detected": False, "animal": None, "confidence": 0.0, "inference_ms": 0.0},
+        "consecutive": 0,
+        "latest_time": 0.0,
+    }
+
+    if dashboard_sio is not None:
+        @dashboard_sio.on("detection_update")
+        def _on_dashboard_detection(data, _state=detection_state):
+            _state["latest"] = data
+            _state["latest_time"] = time.time()
+            if data.get("detected") and data.get("confidence", 0) >= AUTO_TRIGGER_MIN_CONFIDENCE:
+                _state["consecutive"] += 1
+            else:
+                _state["consecutive"] = 0
+
+    # Manual override (dashboard MANUAL OVERRIDE panel). The
+    # dashboard_sio.on callback below runs on Socket.IO's own background
+    # thread -- it only ever writes simple values into manual_control, it
+    # never touches sim directly (same "flag + main thread acts on it"
+    # pattern as detection_state above). RETURN_HOME is handled via
+    # pending_return_home rather than calling sim.start_return_home()
+    # from that thread directly, since that call does real work
+    # (plan_path) and mutates sim.path/sim.pos -- better done
+    # synchronously from the main loop, same reasoning.
+    manual_control = {
+        "teleop_active": False, "command": "STOP",
+        "pending_return_home": False, "pending_turn": None,
+    }
+    # Only log/emit a mission_event when the command actually changes,
+    # not every single 100ms step while a command is held sticky.
+    manual_control_last_logged = {"command": None}
+
+    if dashboard_sio is not None:
+        @dashboard_sio.on("manual_command")
+        def _on_manual_command(data, _state=manual_control):
+            command = str(data.get("command", "")).upper()
+            if command == "RETURN_HOME":
+                _state["teleop_active"] = False
+                _state["pending_return_home"] = True
+            elif command == "EMERGENCY_STOP":
+                _state["teleop_active"] = True
+                _state["command"] = "STOP"
+            elif command in MANUAL_TURN_COMMANDS:
+                # Still engages teleop_active (turning has to pause
+                # autonomous stepping too, or the very next autonomous
+                # step recalculates heading from the planned path and
+                # instantly overwrites the turn) but deliberately leaves
+                # "command" (the sticky FORWARD/BACKWARD/STOP) untouched
+                # -- so a LEFT/RIGHT click while already driving forward
+                # curves the rover instead of cancelling the drive, same
+                # as steering a real d-pad. pending_turn itself is
+                # one-shot, applied once in the main loop below.
+                _state["teleop_active"] = True
+                _state["pending_turn"] = command
+            elif command in MANUAL_COMMANDS:
+                _state["teleop_active"] = True
+                _state["command"] = command
 
     camera_yaw = CAMERA_YAW
     camera_pitch = CAMERA_PITCH
@@ -843,7 +1212,7 @@ def run_live(sim, husky, pet_id, pet_marker_id):
 
     apply_camera()
     status_text_id = p.addUserDebugText(
-        _status_label(sim), STATUS_TEXT_POS, textColorRGB=[1, 1, 1], textSize=1.5,
+        _status_label(sim, manual_control["teleop_active"]), STATUS_TEXT_POS, textColorRGB=[1, 1, 1], textSize=1.5,
     )
     pet_wanderer = PetWanderer(INITIAL_PET_POS)
     marker_ids = []
@@ -915,6 +1284,26 @@ def run_live(sim, husky, pet_id, pet_marker_id):
                 if fail_message_id is not None:
                     p.removeUserDebugItem(fail_message_id)
                     fail_message_id = None
+                # Reset the dashboard bridge's own tracking too, so a
+                # post-reset speed reading isn't computed against a
+                # position from before the reset, and so mission_event
+                # correctly announces the fresh SEARCHING state.
+                dashboard_last_pos = None
+                dashboard_last_state = sim.fsm.state.name
+                detection_state["consecutive"] = 0
+                detection_state["latest"] = {"detected": False, "animal": None, "confidence": 0.0, "inference_ms": 0.0}
+                manual_control["teleop_active"] = False
+                manual_control["command"] = "STOP"
+                manual_control["pending_return_home"] = False
+                manual_control["pending_turn"] = None
+                manual_control_last_logged["command"] = None
+                if dashboard_sio is not None:
+                    try:
+                        dashboard_sio.emit("mission_event", {"message": "Mission reset."})
+                        dashboard_sio.emit("mission_update", {"state": sim.fsm.state.name})
+                    except Exception as e:
+                        print(f"Dashboard emit failed ({e}) -- continuing without it")
+                        dashboard_sio = None
             reset_was_down = reset_down
 
             if sim.fsm.state.name == "SEARCHING":
@@ -951,6 +1340,13 @@ def run_live(sim, husky, pet_id, pet_marker_id):
             if space_down and not space_was_down:
                 if sim.fsm.state.name == "SEARCHING":
                     ok, message = sim.trigger_pet_sound(pet_wanderer.pos)
+                    if ok:
+                        # SPACE hands control back to the autonomous
+                        # approach -- without this, the FSM would move to
+                        # APPROACHING but the loop below would keep
+                        # applying manual commands instead of following
+                        # the planned path to the pet.
+                        manual_control["teleop_active"] = False
                     if not ok and message:
                         if fail_message_id is not None:
                             p.removeUserDebugItem(fail_message_id)
@@ -970,7 +1366,66 @@ def run_live(sim, husky, pet_id, pet_marker_id):
                 marker_ids.extend(draw_planned_path(sim.path))
                 path_drawn = True
 
-            sim.step()
+            if manual_control["pending_return_home"]:
+                manual_control["pending_return_home"] = False
+                ok, message = sim.start_return_home()
+                print(f"RETURN_HOME {'started' if ok else 'failed: ' + str(message)}")
+                if dashboard_sio is not None:
+                    try:
+                        dashboard_sio.emit("mission_event", {
+                            "message": "Returning home." if ok else f"RETURN_HOME failed: {message}",
+                        })
+                    except Exception as e:
+                        print(f"Dashboard emit failed ({e}) -- continuing without it")
+                        dashboard_sio = None
+
+            if manual_control["pending_turn"] is not None:
+                turn_command = manual_control["pending_turn"]
+                manual_control["pending_turn"] = None
+                print(f"Manual override: {turn_command}")
+                if dashboard_sio is not None:
+                    try:
+                        dashboard_sio.emit("mission_event", {"message": f"Manual override: {turn_command}"})
+                    except Exception as e:
+                        print(f"Dashboard emit failed ({e}) -- continuing without it")
+                        dashboard_sio = None
+                apply_manual_turn(sim, turn_command)
+
+            if manual_control["teleop_active"]:
+                if manual_control["command"] != manual_control_last_logged["command"]:
+                    manual_control_last_logged["command"] = manual_control["command"]
+                    print(f"Manual override: {manual_control['command']}")
+                    if dashboard_sio is not None:
+                        try:
+                            dashboard_sio.emit("mission_event", {"message": f"Manual override: {manual_control['command']}"})
+                        except Exception as e:
+                            print(f"Dashboard emit failed ({e}) -- continuing without it")
+                            dashboard_sio = None
+                apply_manual_command(sim, manual_control["command"])
+            else:
+                manual_control_last_logged["command"] = None
+                visual_bearing_deg = None
+                if sim.fsm.state.name == "APPROACHING":
+                    latest = detection_state["latest"]
+                    fresh = (time.time() - detection_state["latest_time"]) < VISUAL_SERVO_FRESHNESS_S
+                    if fresh and latest.get("detected") and latest.get("offset_x_px") is not None:
+                        detection = Detection(
+                            offset_x_px=latest["offset_x_px"],
+                            bbox_width_px=latest["bbox_width_px"],
+                            bbox_height_px=latest["bbox_height_px"],
+                            image_width_px=latest["image_width_px"],
+                            image_height_px=latest["image_height_px"],
+                        )
+                        # + onboard_pan_deg: if the onboard camera has
+                        # been panned away from straight-ahead (IJKL),
+                        # the detection's pixel offset is relative to
+                        # that panned view, not the rover's own heading
+                        # -- has to be added in or the rover would steer
+                        # toward the wrong bearing whenever panned.
+                        visual_bearing_deg = compute_target_bearing(
+                            sim.heading_deg + onboard_pan_deg, detection, ONBOARD_CAM_FOV_DEG,
+                        )
+                sim.step(visual_bearing_deg)
             set_husky_pose(husky, sim.pos, sim.heading_deg)
             if step_i % TRAIL_MARKER_EVERY_N_STEPS == 0:
                 if sim.fsm.state.name == "APPROACHING":
@@ -978,13 +1433,39 @@ def run_live(sim, husky, pet_id, pet_marker_id):
                 elif sim.fsm.state.name == "SEARCHING" and not sim.search_exhausted:
                     marker_ids.append(drop_trail_marker(sim.pos, TRAIL_COLOR_SEARCH))
 
+            if dashboard_sio is not None:
+                # State-change events fire immediately (not throttled) so
+                # the dashboard reacts the same instant SPACE is pressed,
+                # not up to a second late.
+                if sim.fsm.state.name != dashboard_last_state:
+                    try:
+                        emit_dashboard_event(dashboard_sio, dashboard_last_state, sim.fsm.state.name)
+                    except Exception as e:
+                        print(f"Dashboard emit failed ({e}) -- continuing without it")
+                        dashboard_sio = None
+                    dashboard_last_state = sim.fsm.state.name
+                if dashboard_sio is not None and step_i % DASHBOARD_EMIT_EVERY_N_STEPS == 0:
+                    if dashboard_last_pos is not None:
+                        elapsed_sim_time = DASHBOARD_EMIT_EVERY_N_STEPS * DT
+                        speed = np.linalg.norm(sim.pos - dashboard_last_pos) / elapsed_sim_time
+                    else:
+                        speed = 0.0
+                    dashboard_last_pos = sim.pos.copy()
+                    try:
+                        latest = detection_state["latest"]
+                        fusion_confidence = latest["confidence"] if latest["detected"] else 0.0
+                        emit_dashboard_telemetry(dashboard_sio, sim, speed, fusion_confidence)
+                    except Exception as e:
+                        print(f"Dashboard emit failed ({e}) -- continuing without it")
+                        dashboard_sio = None
+
             # Re-applied every frame (not just on camera_changed) since the
             # look-at target tracks the rover's live position as it moves.
             apply_camera()
 
             p.removeUserDebugItem(status_text_id)
             status_text_id = p.addUserDebugText(
-                _status_label(sim), STATUS_TEXT_POS, textColorRGB=[1, 1, 1], textSize=1.5,
+                _status_label(sim, manual_control["teleop_active"]), STATUS_TEXT_POS, textColorRGB=[1, 1, 1], textSize=1.5,
             )
 
             # Expensive (~115-180ms on this scene) regardless of renderer --
@@ -993,6 +1474,27 @@ def run_live(sim, husky, pet_id, pet_marker_id):
             # last frame otherwise. See ONBOARD_RENDER_EVERY_N_STEPS.
             if step_i % ONBOARD_RENDER_EVERY_N_STEPS == 0:
                 onboard_frame = render_onboard_camera(sim.pos, sim.heading_deg, onboard_pan_deg, onboard_tilt_deg)
+                if dashboard_sio is not None:
+                    try:
+                        emit_dashboard_frame(dashboard_sio, "onboard_frame", onboard_frame)
+                    except Exception as e:
+                        print(f"Dashboard emit failed ({e}) -- continuing without it")
+                        dashboard_sio = None
+
+                if sim.fsm.state.name == "SEARCHING" and detection_state["consecutive"] >= AUTO_TRIGGER_CONSECUTIVE_DETECTIONS:
+                    detection_state["consecutive"] = 0
+                    latest = detection_state["latest"]
+                    print(
+                        f"YOLO detected {latest['animal']} at {latest['confidence']}% confidence for "
+                        f"{AUTO_TRIGGER_CONSECUTIVE_DETECTIONS} frames -- auto-triggering approach."
+                    )
+                    sim.trigger_pet_sound(pet_wanderer.pos)
+                    manual_control["teleop_active"] = False  # hand control back to the autonomous approach, see the SPACE handler's identical fix above
+                elif sim.fsm.state.name != "SEARCHING":
+                    # Not SEARCHING (already APPROACHING/COMFORTING) --
+                    # don't let a stale detection streak from before the
+                    # last trigger carry over into the next search.
+                    detection_state["consecutive"] = 0
             cv2.imshow(ONBOARD_CAM_WINDOW_NAME, onboard_frame)
             if step_i % SATELLITE_RENDER_EVERY_N_STEPS == 0:
                 satellite_frame = render_satellite_view()
@@ -1011,6 +1513,11 @@ def run_live(sim, husky, pet_id, pet_marker_id):
         pass
     finally:
         cv2.destroyAllWindows()
+        if dashboard_sio is not None:
+            try:
+                dashboard_sio.disconnect()
+            except Exception:
+                pass
 
 
 def run_headless_to_gif(sim, husky, pet_id, save_path, max_steps):
@@ -1077,7 +1584,7 @@ def run_headless_to_gif(sim, husky, pet_id, save_path, max_steps):
     print(f"Saved animation to {save_path}")
 
 
-def run(save_path=None, live=False, max_steps=1500):
+def run(save_path=None, live=False, max_steps=1500, dashboard_url=None):
     p.connect(p.GUI if live else p.DIRECT)
     p.setGravity(0, 0, -9.8)
     if live:
@@ -1094,7 +1601,7 @@ def run(save_path=None, live=False, max_steps=1500):
     husky, pet_id, pet_marker_id = build_world()
 
     if live:
-        run_live(sim, husky, pet_id, pet_marker_id)
+        run_live(sim, husky, pet_id, pet_marker_id, dashboard_url=dashboard_url)
     else:
         run_headless_to_gif(sim, husky, pet_id, save_path, max_steps)
 
@@ -1106,7 +1613,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", help="open a live GUI window instead of rendering headless")
     parser.add_argument("--save", metavar="PATH", help="save animation to PATH (e.g. a .gif)")
+    parser.add_argument(
+        "--dashboard-url", metavar="URL", default=None,
+        help="connect to the paws-dashboard Flask-SocketIO server and stream real telemetry to it (--live only), e.g. http://127.0.0.1:5001",
+    )
     args = parser.parse_args()
     if not args.live and not args.save:
         parser.error("pass --live for a GUI window or --save PATH to render a GIF")
-    run(save_path=args.save, live=args.live)
+    if args.dashboard_url and not args.live:
+        parser.error("--dashboard-url only applies to --live")
+    run(save_path=args.save, live=args.live, dashboard_url=args.dashboard_url)

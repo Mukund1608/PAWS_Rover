@@ -94,6 +94,18 @@
                     </p>
                 </div>
             </article>
+
+            <article class="card metric-card">
+                <span class="metric-icon">📏</span>
+
+                <div>
+                    <p class="label">DISTANCE TO PET</p>
+                    <h2 id="distance-value">-- m</h2>
+                    <p class="small-text">
+                        Once target acquired
+                    </p>
+                </div>
+            </article>
         </section>
 
         <section class="main-grid">
@@ -104,7 +116,7 @@
                 </div>
 
                 <div class="camera-wrapper">
-                    <img id="camera-feed" src="{{ url_for('video_feed') }}" alt="Live webcam with YOLO detection">
+                    <img id="camera-feed" alt="Rover onboard camera feed (from the PAWS sim)">
                 </div>
 
                 <div class="camera-details">

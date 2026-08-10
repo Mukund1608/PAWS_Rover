@@ -59,6 +59,17 @@ socket.on("disconnect", () => {
 });
 
 
+// Frames pushed from the PAWS sim (see nav/scripts/simulate_pet_rescue.py's
+// dashboard bridge) as base64 JPEG, relayed by the server the same way as
+// the telemetry events. Overwrites the camera-feed img's initial webcam
+// src once the sim starts sending real frames.
+socket.on("onboard_frame", (data) => {
+    document.getElementById(
+        "camera-feed"
+    ).src = "data:image/jpeg;base64," + data.jpg;
+});
+
+
 socket.on("detection_update", (data) => {
     const animalName = document.getElementById(
         "animal-name"
@@ -177,6 +188,12 @@ socket.on("telemetry_update", (data) => {
     document.getElementById(
         "fusion-confidence"
     ).textContent = `${data.fusion_confidence}%`;
+
+    document.getElementById(
+        "distance-value"
+    ).textContent = data.distance_to_pet_m == null
+        ? "-- m"
+        : `${data.distance_to_pet_m} m`;
 
     updateDistressScore(data.distress_score);
 });

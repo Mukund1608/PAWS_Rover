@@ -1,16 +1,28 @@
 from __future__ import annotations
 
 import atexit
+import os
 import random
 import threading
 import time
 from typing import Any
 
 import cv2
-from flask import Flask, Response, render_template
+import torch
+from flask import Flask, Response, render_template, request
 from flask_socketio import SocketIO
 from ultralytics import YOLO
 
+# Required on this machine -- without it, any model.predict() call
+# segfaults (confirmed via direct testing: crashes even on a bare random
+# frame, unrelated to the sim/pybullet). Likely a native BLAS/OpenMP
+# thread-pool conflict common with bundled macOS torch CPU builds; this
+# workaround fully resolved it. See nav/scripts/simulate_pet_rescue.py's
+# load_yolo_model() for the same fix on the sim side, where detection
+# actually runs now -- set here too as a safety net in case this
+# process's own webcam+YOLO path (analyze_frame/generate_camera_frames)
+# ever executes, e.g. if a real camera is available on presentation night.
+torch.set_num_threads(1)
 
 app = Flask(__name__)
 
@@ -43,6 +55,14 @@ latest_detection: dict[str, Any] = {
 mission_state = "SEARCHING"
 consecutive_detections = 0
 background_started = False
+
+# simulated_rover_worker is Samantha's original standalone-demo data source
+# (random GPS/telemetry). Off by default now that the PAWS sim can connect
+# as a real Socket.IO client and emit real values -- running both at once
+# would fight over the same fields. Set PAWS_FAKE_TELEMETRY=1 to restore
+# the original standalone behavior (e.g. to demo the dashboard UI alone,
+# with no sim running).
+ENABLE_FAKE_TELEMETRY = os.environ.get("PAWS_FAKE_TELEMETRY") == "1"
 
 
 @app.route("/")
@@ -362,9 +382,10 @@ def handle_connection() -> None:
 
     if not background_started:
         background_started = True
-        socketio.start_background_task(
-            simulated_rover_worker
-        )
+        if ENABLE_FAKE_TELEMETRY:
+            socketio.start_background_task(
+                simulated_rover_worker
+            )
 
     socketio.emit(
         "mission_update",
@@ -374,12 +395,74 @@ def handle_connection() -> None:
     )
 
 
+# The PAWS sim connects as a Socket.IO client (see nav/scripts/
+# simulate_pet_rescue.py's --dashboard-url) and emits these same event
+# names -- but a client emit() only reaches server-side handlers, it does
+# NOT automatically reach other connected clients (browsers). These
+# handlers are the relay: receive real telemetry from the sim client,
+# then broadcast it back out to every browser, the same way
+# simulated_rover_worker did with fake data. skip_sid excludes the sim
+# client itself from the broadcast, since it has no listener for these.
+@socketio.on("gps_update")
+def handle_gps_update_from_sim(data: dict[str, Any]) -> None:
+    socketio.emit("gps_update", data, skip_sid=request.sid)
+
+
+@socketio.on("telemetry_update")
+def handle_telemetry_update_from_sim(data: dict[str, Any]) -> None:
+    socketio.emit("telemetry_update", data, skip_sid=request.sid)
+
+
+@socketio.on("mission_update")
+def handle_mission_update_from_sim(data: dict[str, Any]) -> None:
+    global mission_state
+    mission_state = str(data.get("state", mission_state))
+    socketio.emit("mission_update", data, skip_sid=request.sid)
+
+
+@socketio.on("mission_event")
+def handle_mission_event_from_sim(data: dict[str, Any]) -> None:
+    socketio.emit("mission_event", data, skip_sid=request.sid)
+
+
+# Onboard camera frames pushed from the sim, base64-encoded JPEG. Same
+# relay pattern as the telemetry handlers above.
+#
+# Detection does NOT run here or in the sim's own process -- both were
+# tried and both reliably segfault on this machine (confirmed via direct
+# testing): the sim's process crashes once its live cv2 windows are
+# involved, and this process crashes the first time model.predict() runs
+# from a Flask-SocketIO request-handler thread, even with
+# torch.set_num_threads(1) and even pre-warmed on the main thread first.
+# Detection instead runs in nav/scripts/detection_worker.py, a fully
+# standalone process (no Flask, no pybullet, no GUI windows) that
+# connects here as a plain Socket.IO client -- the one shape that never
+# crashed in testing. It receives this same relayed onboard_frame and
+# emits detection_update back, handled below.
+@socketio.on("onboard_frame")
+def handle_onboard_frame_from_sim(data: dict[str, Any]) -> None:
+    socketio.emit("onboard_frame", data, skip_sid=request.sid)
+
+
+# From detection_worker.py. Broadcast to *everyone*, deliberately
+# including the sim (no skip_sid) -- the sim listens for this to decide
+# whether to auto-trigger the search interrupt (see run_live's
+# detection_state/dashboard_sio.on wiring in simulate_pet_rescue.py).
+@socketio.on("detection_update")
+def handle_detection_update(data: dict[str, Any]) -> None:
+    socketio.emit("detection_update", data)
+
+
 @socketio.on("manual_command")
 def handle_manual_command(data: dict[str, Any]) -> None:
     """
-    Receive demonstration manual-control commands.
+    Receive manual-control commands from a browser and relay them to the
+    sim (broadcast, same relay pattern as everything else in this file --
+    the sim connects as a Socket.IO client and listens for this event;
+    see simulate_pet_rescue.py's manual_control/dashboard_sio.on wiring).
 
-    No motors are controlled in this laptop prototype.
+    No motors are controlled by *this* laptop-prototype process itself --
+    it's a pure relay. The sim is what actually moves the rover.
     """
     command = str(data.get("command", "")).upper()
 
@@ -398,12 +481,7 @@ def handle_manual_command(data: dict[str, Any]) -> None:
 
     print(f"Manual command received: {command}")
 
-    socketio.emit(
-        "mission_event",
-        {
-            "message": f"Manual command: {command}"
-        },
-    )
+    socketio.emit("manual_command", {"command": command})
 
     socketio.emit(
         "command_confirmation",
@@ -426,7 +504,7 @@ if __name__ == "__main__":
     socketio.run(
         app,
         host="127.0.0.1",
-        port=5000,
+        port=5001,
         debug=False,
         allow_unsafe_werkzeug=True,
     )
