@@ -226,6 +226,15 @@ DT = 0.1
 WAYPOINT_TOLERANCE_M = 0.3
 SAFE_STOP_DISTANCE_M = 2.5  # how close the rover gets to the pet before stopping -- not on top of it
 
+# After-finding sequence (COMFORTING -> DELIVERING -> REPORTING ->
+# RETURNING), per the user's spec: a simple timed dwell standing in for
+# the real water-dispenser hardware (no actual dispense-complete signal
+# to wait on in sim), then a report display window, then auto-return.
+# Randomized rather than fixed so repeated missions don't look
+# mechanically identical.
+DELIVERY_DURATION_RANGE_S = (7.0, 10.0)
+REPORT_DISPLAY_DURATION_S = 5.0
+
 # Manual override (dashboard MANUAL OVERRIDE panel). FORWARD/BACKWARD/
 # STOP are "sticky" -- a command stays in effect (continuous movement
 # every sim step) until a different command arrives, since the
@@ -269,6 +278,13 @@ DOG_MODEL_SCALE = 1.2 / 38.6728
 DOG_BARK_MP3 = os.path.join(NAV_DIR, "dragon-studio-free-dog-bark-419014.mp3")
 GRASS_TEXTURE_PATH = os.path.join(NAV_DIR, "grass_texture.png")  # procedurally generated, see nav/CHECKPOINT.md
 PET_GROUND_Z = 0.05  # small clearance so the mesh doesn't z-fight the ground plane
+# Well outside BOUNDS/camera view -- "hides" the rescued pet by just
+# relocating it (reusing set_pet_pose, same as everywhere else the pet
+# moves) rather than fiddling with mesh visibility/alpha, which is more
+# fragile across renderers. R-reset brings it back automatically, since
+# reset already repositions the pet to INITIAL_PET_POS via a fresh
+# PetWanderer -- no separate "show it again" logic needed.
+PET_HIDDEN_POS = (-50.0, -50.0)
 AUTO_TRIGGER_AFTER_STEPS = 20  # headless (--save) mode only; --live waits for SPACE
 
 # Starting camera pose. Lower pitch than a top-down map view, for a more
@@ -389,6 +405,10 @@ DASHBOARD_TRANSITION_MESSAGES = {
     ("SEARCHING", "APPROACHING"): "Target detected -- approaching.",
     ("APPROACHING", "SEARCHING"): "Target lost -- resuming search.",
     ("APPROACHING", "COMFORTING"): "Reached the pet.",
+    ("COMFORTING", "DELIVERING"): "Delivering water to the pet.",
+    # REPORTING -> RETURNING is deliberately not listed here -- it needs
+    # sim.report_message's real coordinates, passed via emit_dashboard_
+    # event's message_override, not a static string.
 }
 
 
@@ -427,8 +447,10 @@ def emit_dashboard_telemetry(sio, sim, speed_mps, fusion_confidence=0.0):
     })
 
 
-def emit_dashboard_event(sio, from_state, to_state):
-    message = DASHBOARD_TRANSITION_MESSAGES.get((from_state, to_state), f"State changed: {from_state} -> {to_state}")
+def emit_dashboard_event(sio, from_state, to_state, message_override=None):
+    message = message_override or DASHBOARD_TRANSITION_MESSAGES.get(
+        (from_state, to_state), f"State changed: {from_state} -> {to_state}",
+    )
     sio.emit("mission_event", {"message": message})
     sio.emit("mission_update", {"state": to_state})
 
@@ -646,6 +668,22 @@ class PetRescueSim:
         # trigger_pet_sound, just routing home instead of to the pet.
         self.manual_return_active = False
 
+        # After-finding sequence (COMFORTING -> DELIVERING -> REPORTING ->
+        # RETURNING). delivery_duration_s is randomized per mission within
+        # DELIVERY_DURATION_RANGE_S each time COMFORTING is entered, not a
+        # fixed constant -- see _step_comforting. report_message holds the
+        # pet's real coordinates once computed (_step_delivering), for
+        # both the on-screen display and the dashboard mission_event.
+        # pet_rescued flips True the instant REPORTING ends (entering
+        # RETURNING) -- run_live watches it (edge-triggered) to hide the
+        # pet model and show "mission complete", since that's a view-layer
+        # effect this pure-logic class doesn't touch PyBullet to do itself.
+        self.delivery_elapsed_s = 0.0
+        self.delivery_duration_s = 0.0
+        self.report_elapsed_s = 0.0
+        self.report_message = None
+        self.pet_rescued = False
+
         # Autonomous search state. search_waypoints are lawnmower coverage
         # milestones (obstacles ignored, per lawnmower.py); each leg
         # between consecutive milestones is routed with plan_path/A* so
@@ -667,8 +705,29 @@ class PetRescueSim:
         waypoint. Skips (rather than getting stuck on) a leg whose target
         falls inside an obstacle's inflated footprint -- lawnmower.py
         doesn't know about obstacles, so this can legitimately happen.
+
+        Loops back to the first waypoint once a full pass completes
+        without a detection, rather than idling forever at the last
+        waypoint (confirmed live: the rover can genuinely finish the
+        whole sweep without spotting the pet, since it wanders on its
+        own -- a second pass has a real chance of finding it where the
+        first one didn't). SPACE and auto-trigger both still work
+        mid-sweep regardless of which pass this is.
+
+        Bounded (not a bare `while True`) as a safety net against
+        looping forever recomputing failed A* plans if the rover is
+        ever truly boxed in with nowhere reachable -- extremely
+        unlikely given the obstacle field's clearances, but a bare
+        infinite loop inside a single step() call would hang the whole
+        real-time simulation if it ever happened.
         """
-        while self.search_leg_idx < len(self.search_waypoints):
+        attempts = 0
+        max_attempts = len(self.search_waypoints) * 2  # a full pass, plus room for the loop-back
+        while attempts < max_attempts:
+            attempts += 1
+            if self.search_leg_idx >= len(self.search_waypoints):
+                self.search_leg_idx = 0
+                print("Search area fully covered without finding the pet -- sweeping again.")
             target = self.search_waypoints[self.search_leg_idx]
             try:
                 self.path = _drop_short_segments(
@@ -681,6 +740,8 @@ class PetRescueSim:
             if len(self.path) > 1:
                 self.heading_deg = enu_bearing_deg(*(self.path[1] - self.path[0]))
             return
+        # Genuinely can't reach anywhere in the search area from here --
+        # idle rather than spin. See docstring; not expected in practice.
         self.search_exhausted = True
         self.path = None
 
@@ -766,6 +827,14 @@ class PetRescueSim:
             self._step_searching()
         elif self.fsm.state.name == "APPROACHING":
             self._step_approaching(visual_bearing_deg)
+        elif self.fsm.state.name == "COMFORTING":
+            self._step_comforting()
+        elif self.fsm.state.name == "DELIVERING":
+            self._step_delivering()
+        elif self.fsm.state.name == "REPORTING":
+            self._step_reporting()
+        elif self.fsm.state.name == "RETURNING":
+            self._step_returning()
 
     def _step_searching(self):
         if self.search_exhausted or self.path is None:
@@ -787,12 +856,80 @@ class PetRescueSim:
         # the rover *steers* on the way in, not how it decides "arrived".
         if np.linalg.norm(self.goal - self.pos) <= SAFE_STOP_DISTANCE_M:
             self.fsm.handle_event(MissionEvent.TARGET_REACHED)  # -> COMFORTING
-            self.done = True
             return
         if visual_bearing_deg is not None:
             self._advance_visual(visual_bearing_deg)
         else:
             self._advance_along_path()
+
+    def _step_comforting(self):
+        """Instant pass-through -- no distinct comforting behavior/timer
+        was specified, so this just starts the actually-specified part
+        (delivering water) immediately. Still a real FSM state visit,
+        matching the state machine diagram and mission_fsm.py's
+        transition table, just a one-tick one.
+        """
+        self.delivery_elapsed_s = 0.0
+        self.delivery_duration_s = float(np.random.uniform(*DELIVERY_DURATION_RANGE_S))
+        self.fsm.handle_event(MissionEvent.COMFORT_COMPLETE)  # -> DELIVERING
+
+    def _step_delivering(self):
+        """Simple timed dwell standing in for the real water-dispenser
+        hardware, which doesn't exist in sim -- there's no actual
+        dispense-complete signal to wait on, so a randomized duration
+        (DELIVERY_DURATION_RANGE_S) is the whole model. Builds the
+        report message here (not in _step_reporting) so it's ready the
+        instant REPORTING is entered, using the pet's real coordinates
+        at self.goal -- "dog's location sent to operator," per spec.
+        """
+        self.delivery_elapsed_s += DT
+        if self.delivery_elapsed_s < self.delivery_duration_s:
+            return
+        lat, lon = enu_to_latlon(self.goal[0], self.goal[1], *DASHBOARD_GPS_ORIGIN)
+        self.report_message = f"Pet located at {lat:.6f}, {lon:.6f} -- report sent to operator."
+        self.report_elapsed_s = 0.0
+        self.fsm.handle_event(MissionEvent.DELIVERY_COMPLETE)  # -> REPORTING
+
+    def _step_reporting(self):
+        """Holds the report message on screen for REPORT_DISPLAY_DURATION_S
+        before moving on -- "give it 5s for the dog to disappear" per
+        spec. self.pet_rescued flips True the instant this ends (entering
+        RETURNING); run_live watches that flag to actually hide the pet
+        model and show "mission complete," since this class doesn't
+        touch PyBullet itself.
+        """
+        self.report_elapsed_s += DT
+        if self.report_elapsed_s < REPORT_DISPLAY_DURATION_S:
+            return
+        self.pet_rescued = True
+        self.path = None  # force _step_returning to plan a fresh path home
+        self.fsm.handle_event(MissionEvent.REPORT_SENT)  # -> RETURNING
+
+    def _step_returning(self):
+        """Auto-triggered return home once the after-finding sequence
+        completes. Reuses the same A* path-home planning as the manual
+        RETURN_HOME (start_return_home()), but drives it through the
+        FSM's own RETURNING state instead of the separate
+        manual_return_active flag -- unlike the manual dashboard button
+        (which deliberately bypasses FSM state so it can interrupt from
+        anywhere), this auto-return *is* the mission's real final phase,
+        so the dashboard should genuinely show RETURNING, not whatever
+        state was active before.
+        """
+        if self.path is None:
+            try:
+                self.path = _drop_short_segments(
+                    plan_path(tuple(self.pos), ROVER_START, BOUNDS, CELL_SIZE_M, OBSTACLES, INFLATION_M)
+                )
+            except ValueError as e:
+                print(f"Auto return-home failed from {tuple(self.pos)}: {e} -- stopping in place")
+                self.done = True
+                return
+            self.wp_idx = 1 if len(self.path) > 1 else 0
+            if len(self.path) > 1:
+                self.heading_deg = enu_bearing_deg(*(self.path[1] - self.path[0]))
+        if self._advance_along_path():
+            self.done = True  # home -- mission fully complete, matches RETURNING being terminal in mission_fsm
 
     def _advance_visual(self, target_bearing_deg):
         """One kinematic step steering toward a live camera-derived
@@ -1106,10 +1243,17 @@ def _status_label(sim, manual_active=False):
     state_name = sim.fsm.state.name
     if state_name == "SEARCHING" and sim.search_exhausted:
         return "SEARCH AREA FULLY COVERED, IDLE -- SPACE still triggers, R resets, WASD/Z/X/IJKL camera"
+    if state_name == "REPORTING" and sim.report_message:
+        return f"{sim.report_message} -- R resets, WASD/Z/X/IJKL camera"
+    if state_name == "RETURNING" and sim.pet_rescued:
+        return "MISSION COMPLETE -- returning to base -- R resets, WASD/Z/X/IJKL camera"
     return {
         "SEARCHING": "AUTONOMOUSLY SEARCHING -- pet wanders, arrows override it, SPACE triggers early, R resets, WASD/Z/X/IJKL camera",
         "APPROACHING": "APPROACHING pet -- R resets, WASD/Z/X/IJKL camera",
         "COMFORTING": "FOUND THE PET! -- R to reset, WASD/Z/X/IJKL camera",
+        "DELIVERING": "DELIVERING WATER TO THE PET -- R resets, WASD/Z/X/IJKL camera",
+        "REPORTING": "PREPARING REPORT -- R resets, WASD/Z/X/IJKL camera",
+        "RETURNING": "RETURNING TO BASE -- R resets, WASD/Z/X/IJKL camera",
     }.get(state_name, state_name)
 
 
@@ -1215,6 +1359,7 @@ def run_live(sim, husky, pet_id, pet_marker_id, dashboard_url=None):
         _status_label(sim, manual_control["teleop_active"]), STATUS_TEXT_POS, textColorRGB=[1, 1, 1], textSize=1.5,
     )
     pet_wanderer = PetWanderer(INITIAL_PET_POS)
+    pet_hidden = False  # edge-triggered on sim.pet_rescued, see the after-finding sequence
     marker_ids = []
     path_drawn = False
     step_i = 0
@@ -1279,6 +1424,7 @@ def run_live(sim, husky, pet_id, pet_marker_id, dashboard_url=None):
                 path_drawn = False
                 sim = PetRescueSim()
                 pet_wanderer = PetWanderer(INITIAL_PET_POS)
+                pet_hidden = False
                 set_pet_pose(pet_id, pet_marker_id, pet_wanderer.pos)
                 set_husky_pose(husky, sim.pos, sim.heading_deg)
                 if fail_message_id is not None:
@@ -1427,6 +1573,9 @@ def run_live(sim, husky, pet_id, pet_marker_id, dashboard_url=None):
                         )
                 sim.step(visual_bearing_deg)
             set_husky_pose(husky, sim.pos, sim.heading_deg)
+            if sim.pet_rescued and not pet_hidden:
+                pet_hidden = True
+                set_pet_pose(pet_id, pet_marker_id, PET_HIDDEN_POS)
             if step_i % TRAIL_MARKER_EVERY_N_STEPS == 0:
                 if sim.fsm.state.name == "APPROACHING":
                     marker_ids.append(drop_trail_marker(sim.pos, TRAIL_COLOR_APPROACH))
@@ -1439,7 +1588,13 @@ def run_live(sim, husky, pet_id, pet_marker_id, dashboard_url=None):
                 # not up to a second late.
                 if sim.fsm.state.name != dashboard_last_state:
                     try:
-                        emit_dashboard_event(dashboard_sio, dashboard_last_state, sim.fsm.state.name)
+                        # REPORTING -> RETURNING carries the real report
+                        # message (pet's coordinates) instead of a
+                        # static/generic transition string.
+                        override = sim.report_message if (
+                            dashboard_last_state == "REPORTING" and sim.fsm.state.name == "RETURNING"
+                        ) else None
+                        emit_dashboard_event(dashboard_sio, dashboard_last_state, sim.fsm.state.name, override)
                     except Exception as e:
                         print(f"Dashboard emit failed ({e}) -- continuing without it")
                         dashboard_sio = None
