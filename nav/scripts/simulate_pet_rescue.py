@@ -360,10 +360,10 @@ ONBOARD_PAN_MAX_DEG = 90.0  # +/- swivel range from straight ahead
 ONBOARD_TILT_MIN_DEG = -45.0  # down
 ONBOARD_TILT_MAX_DEG = 45.0  # up
 
-# World position for the on-screen status text -- picked (empirically, by
-# rendering a marker there and checking the frame) to land near the bottom
-# of the initial camera view, clear of the rover/trees/pet.
-STATUS_TEXT_POS = [2.0, 2.0, 0.5]
+# World position for the on-screen fail message (SPACE pressed but the
+# pet was unreachable) -- picked (empirically, by rendering a marker
+# there and checking the frame) to land near the bottom of the initial
+# camera view, clear of the rover/trees/pet.
 FAIL_MESSAGE_POS = [2.0, 2.0, 1.2]
 FAIL_MESSAGE_DURATION_STEPS = 30  # ~3s at DT=0.1
 
@@ -1235,27 +1235,6 @@ def apply_manual_turn(sim, command):
         sim.heading_deg = wrap_to_180(sim.heading_deg + MANUAL_TURN_STEP_DEG)
 
 
-def _status_label(sim, manual_active=False):
-    if manual_active:
-        return "MANUAL OVERRIDE ACTIVE -- dashboard controls the rover, R resets, WASD/Z/X/IJKL camera"
-    if sim.manual_return_active:
-        return "RETURNING HOME (manual) -- R resets, WASD/Z/X/IJKL camera"
-    state_name = sim.fsm.state.name
-    if state_name == "SEARCHING" and sim.search_exhausted:
-        return "SEARCH AREA FULLY COVERED, IDLE -- SPACE still triggers, R resets, WASD/Z/X/IJKL camera"
-    if state_name == "REPORTING" and sim.report_message:
-        return f"{sim.report_message} -- R resets, WASD/Z/X/IJKL camera"
-    if state_name == "RETURNING" and sim.pet_rescued:
-        return "MISSION COMPLETE -- returning to base -- R resets, WASD/Z/X/IJKL camera"
-    return {
-        "SEARCHING": "AUTONOMOUSLY SEARCHING -- pet wanders, arrows override it, SPACE triggers early, R resets, WASD/Z/X/IJKL camera",
-        "APPROACHING": "APPROACHING pet -- R resets, WASD/Z/X/IJKL camera",
-        "COMFORTING": "FOUND THE PET! -- R to reset, WASD/Z/X/IJKL camera",
-        "DELIVERING": "DELIVERING WATER TO THE PET -- R resets, WASD/Z/X/IJKL camera",
-        "REPORTING": "PREPARING REPORT -- R resets, WASD/Z/X/IJKL camera",
-        "RETURNING": "RETURNING TO BASE -- R resets, WASD/Z/X/IJKL camera",
-    }.get(state_name, state_name)
-
 
 def run_live(sim, husky, pet_id, pet_marker_id, dashboard_url=None):
     import time
@@ -1355,9 +1334,6 @@ def run_live(sim, husky, pet_id, pet_marker_id, dashboard_url=None):
         )
 
     apply_camera()
-    status_text_id = p.addUserDebugText(
-        _status_label(sim, manual_control["teleop_active"]), STATUS_TEXT_POS, textColorRGB=[1, 1, 1], textSize=1.5,
-    )
     pet_wanderer = PetWanderer(INITIAL_PET_POS)
     pet_hidden = False  # edge-triggered on sim.pet_rescued, see the after-finding sequence
     marker_ids = []
@@ -1617,11 +1593,6 @@ def run_live(sim, husky, pet_id, pet_marker_id, dashboard_url=None):
             # Re-applied every frame (not just on camera_changed) since the
             # look-at target tracks the rover's live position as it moves.
             apply_camera()
-
-            p.removeUserDebugItem(status_text_id)
-            status_text_id = p.addUserDebugText(
-                _status_label(sim, manual_control["teleop_active"]), STATUS_TEXT_POS, textColorRGB=[1, 1, 1], textSize=1.5,
-            )
 
             # Expensive (~115-180ms on this scene) regardless of renderer --
             # only re-rendered every Nth step so it doesn't stall keyboard
