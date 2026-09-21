@@ -17,15 +17,22 @@ itself.**
 ```bash
 git clone https://github.com/Mukund1608/PAWS_Rover.git
 cd PAWS_Rover
+git checkout hardware-deployment
 ```
 
 ```bash
 # if already cloned
 cd PAWS_Rover
 git fetch origin
-git checkout feature/manual-movement-and-maneuvering
+git checkout hardware-deployment
 git pull
 ```
+
+`hardware-deployment` is the branch built for this doc specifically — it
+has the simulation scripts and 3D/audio/texture assets stripped out, and
+keeps only the tested `paws_nav/` algorithm modules, the dashboard, and
+the hardware glue scripts (`gps_feed.py`, `motor_driver.py`,
+`heading_bridge.py`, `detection_worker.py`).
 
 ### 1.2 Confirm Python version
 
