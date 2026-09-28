@@ -1,73 +1,62 @@
-"""Motor output for the real rover -- PLACEHOLDER.
+"""Motor output for the real rover: throttle + steering, via the ESP32 hub.
 
-`paws_nav.heading_controller.compute_motor_commands()` already outputs
-exactly what a real motor driver needs: normalized per-side speeds
-`(left_cmd, right_cmd)`, each in [-1.0, 1.0]. Nothing about that
-function needs to change for real hardware -- this module is just the
-missing "last mile" that takes those two numbers and actually does
-something with them.
+The rover has one drive motor (a Hobbywing QuicRun 1060 ESC) and one
+steering servo -- not independent left/right wheels -- so the output
+shape here matches `paws_nav.heading_controller.compute_ackermann_command`
+(throttle, steering_deg), not `compute_motor_commands` (left, right).
 
-Right now it only logs. Replace `send_motor_command`'s body once the
-motor driver hardware/protocol is decided.
-
-Likely real options, per the PDR:
-    - Serial to an ESP32 running its own motor-control firmware (this is
-      the "ESP32-facing ROS node" heading_controller.py's own docstring
-      already anticipates) -- send a small JSON/CSV command each cycle,
-      e.g. `{"left": 0.42, "right": -0.10}\\n` over UART.
-    - Direct PWM from the Pi's own GPIO pins to a motor driver board
-      (e.g. an H-bridge) -- would use something like `gpiozero` or
-      `RPi.GPIO` instead of serial.
-
-Whichever it ends up being, only this file needs to change -- every
-caller just imports `send_motor_command` and passes it two floats.
+The ESC and servo are both wired to and driven by the ESP32, not the
+Pi directly -- this just sends a command line over esp32_link.py's
+shared serial connection; the .ino firmware converts it into actual PWM
+pulses. See esp32_firmware/PROTOCOL.md for the exact line format, and
+esp32_firmware/paws_rover_firmware.ino's writeMotorOutputs() for two
+unverified assumptions (ESC neutral point, steering sign) that need to
+be checked on the bench before trusting this on the rover.
 """
 
 import time
 
+import esp32_link
 
-def send_motor_command(left_cmd, right_cmd):
-    """Send one motor command cycle to the real rover.
+MAX_STEERING_DEG = 30.0  # must match compute_ackermann_command's max_steering_deg
+
+
+def send_motor_command(throttle, steering_deg):
+    """Send one throttle/steering command cycle to the real rover.
 
     Args:
-        left_cmd, right_cmd: normalized per-side speed in [-1.0, 1.0],
-            straight from heading_controller.compute_motor_commands().
+        throttle: normalized speed in [-1.0, 1.0], straight from
+            heading_controller.compute_ackermann_command().
+        steering_deg: steering angle in [-MAX_STEERING_DEG, MAX_STEERING_DEG].
 
-    PLACEHOLDER: just logs. Swap this body for a real serial/PWM write
-    once the motor driver hardware is wired up and its exact protocol
-    (baud rate, message format, pin numbers) is known.
-
-    TODO once wired to an ESP32 over serial, for example:
-        import serial, json
-        _ser = serial.Serial("/dev/ttyUSB0", baudrate=115200, timeout=0.1)
-        _ser.write((json.dumps({"left": left_cmd, "right": right_cmd}) + "\\n").encode())
-
-    TODO if driving GPIO/PWM directly instead:
-        from gpiozero import Motor
-        _left_motor = Motor(forward=17, backward=27)
-        _right_motor = Motor(forward=22, backward=23)
-        _left_motor.value = left_cmd
-        _right_motor.value = right_cmd
+    Must be called continuously (e.g. from heading_bridge.py's loop),
+    not just once -- the ESP32 firmware stops the motors if it doesn't
+    receive a command for 1 second (see PROTOCOL.md's failsafe).
     """
-    left_cmd = max(-1.0, min(1.0, float(left_cmd)))
-    right_cmd = max(-1.0, min(1.0, float(right_cmd)))
-    print(f"[motor_driver PLACEHOLDER] left={left_cmd:+.2f}  right={right_cmd:+.2f}")
+    throttle = max(-1.0, min(1.0, float(throttle)))
+    steering_deg = max(-MAX_STEERING_DEG, min(MAX_STEERING_DEG, float(steering_deg)))
+    esp32_link.get_link().send_command(throttle, steering_deg)
+    print(f"[motor_driver] throttle={throttle:+.2f}  steering={steering_deg:+.1f} deg")
 
 
 def stop():
-    """Convenience helper -- zero both motors. Real implementations
-    should call this on shutdown/Ctrl+C so the rover doesn't drive off
-    with its last command if the main loop dies.
+    """Convenience helper -- zero throttle, centered steering. Real
+    callers should call this on shutdown/Ctrl+C so the rover doesn't
+    keep driving on its last command if the main loop dies (though the
+    firmware's own failsafe will also catch this within ~1 second).
     """
     send_motor_command(0.0, 0.0)
 
 
 if __name__ == "__main__":
-    print("Motor driver placeholder self-test (Ctrl+C to stop)...")
+    print("Motor driver bench test -- sends a short throttle/steering sequence (Ctrl+C to stop).")
+    print("VERIFY on the bench, wheels off the ground, before trusting this on the rover:")
+    print("  - throttle=0 should mean the motor does NOT spin (see PROTOCOL.md's ESC neutral point note)")
+    print("  - positive steering_deg should steer right (per compute_ackermann_command's convention)")
     try:
-        for cmd in [(0.5, 0.5), (0.5, -0.5), (-0.3, 0.3), (0.0, 0.0)]:
-            send_motor_command(*cmd)
-            time.sleep(1.0)
+        for throttle, steering_deg in [(0.3, 0.0), (0.3, 15.0), (0.3, -15.0), (0.0, 0.0)]:
+            send_motor_command(throttle, steering_deg)
+            time.sleep(1.5)
     except KeyboardInterrupt:
         pass
     finally:

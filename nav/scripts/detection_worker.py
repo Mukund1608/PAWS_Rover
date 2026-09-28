@@ -33,17 +33,20 @@ cv2.imencode itself. It's kept as its own process anyway (rather than
 folded into the dashboard) so a crash here can't take the dashboard
 server down too.
 
-Usage (sim frames, via the dashboard relay -- current default):
+Usage (sim frames, via the dashboard relay -- for the PyBullet demo):
     conda run -n paws_sim3d python scripts/detection_worker.py --dashboard-url http://127.0.0.1:5001
 
-Usage (real Pi camera, PLACEHOLDER -- no dashboard required to detect):
+Usage (real rover, CSI Pi Camera Module 3 -- no dashboard required to detect):
+    python scripts/detection_worker.py --picamera
+
+Usage (dev-machine fallback, USB webcam, no Pi needed):
     python scripts/detection_worker.py --camera-index 0
 
-`--camera-index` is the fix for the real-hardware gap noted in
-CHECKPOINT.md: without it, this worker can only ever receive frames the
-sim pushes to it over Socket.IO via the dashboard, so detection silently
-does nothing if the dashboard isn't up. With `--camera-index`, the
-worker instead grabs frames directly off a local camera in its own
+`--picamera`/`--camera-index` are the fix for the real-hardware gap
+noted in CHECKPOINT.md: without them, this worker can only ever receive
+frames the sim pushes to it over Socket.IO via the dashboard, so
+detection silently does nothing if the dashboard isn't up. With either
+flag, the worker instead grabs frames directly off a camera in its own
 loop -- the dashboard becomes optional (only used to publish results
 for the operator UI, if reachable), not a hard dependency to detect at
 all.
@@ -118,42 +121,75 @@ def detect_animal(model, frame_bgr):
     }
 
 
-def capture_camera_frame(cap):
-    """Grab one frame from a real camera. PLACEHOLDER capture path --
-    works today with any USB/UVC webcam via cv2.VideoCapture, which is
-    enough to exercise this whole worker end-to-end on the Pi before
-    the actual rover camera (and its exact interface -- USB vs. CSI
-    ribbon vs. `picamera2`) is decided.
+def open_picamera(resolution=(1280, 720)):
+    """Open the rover's real camera -- a Pi Camera Module 3 on the CSI
+    ribbon port (confirmed by the hardware team). Uses `picamera2`, the
+    current standard library for CSI cameras on the Pi (replaces the
+    older `picamera`/`raspistill` stack).
 
-    TODO once the real Pi camera module is wired up and it's a CSI
-    ribbon camera rather than USB, swap this for `picamera2`:
-        from picamera2 import Picamera2
-        picam2 = Picamera2()
-        picam2.start()
-        frame = picam2.capture_array()  # already RGB; convert to BGR for detect_animal
+    720p was mentioned as a working resolution -- actual sustained FPS
+    at this resolution hasn't been measured yet on this specific unit;
+    benchmark it against the 10 FPS floor / 15-25 FPS target before
+    relying on it for the live demo.
+    """
+    from picamera2 import Picamera2
+    picam2 = Picamera2()
+    config = picam2.create_video_configuration(main={"size": resolution, "format": "RGB888"})
+    picam2.configure(config)
+    picam2.start()
+    return picam2
+
+
+def capture_picamera_frame(picam2):
+    """Grab one frame from the CSI Pi camera. `picamera2` returns RGB;
+    detect_animal (and the model) expect BGR, same convention as every
+    other frame source in this codebase (cv2, the sim's onboard render).
+    """
+    frame_rgb = picam2.capture_array()
+    return frame_rgb[:, :, ::-1]  # RGB -> BGR
+
+
+def open_usb_camera(camera_index):
+    """Dev-machine fallback -- a USB/UVC webcam via cv2.VideoCapture.
+    Not the real rover camera (that's the CSI Pi Camera Module 3, see
+    open_picamera above) -- useful for testing this worker's detection
+    logic on a laptop without needing the Pi hardware at all.
     """
     import cv2
+    cap = cv2.VideoCapture(camera_index)
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open camera index {camera_index}")
+    return cap
+
+
+def capture_usb_camera_frame(cap):
     ok, frame_bgr = cap.read()
     if not ok:
         raise RuntimeError("Failed to read a frame from the camera")
     return frame_bgr
 
 
-def run_camera_loop(model, camera_index, sio):
+def run_camera_loop(model, sio, camera_index=None):
     """Detection loop reading directly from a local camera -- no
     dependency on the sim or the dashboard being up to actually detect.
     If `sio` is connected, results are still published for the operator
     dashboard; if not, detections just print locally.
-    """
-    import cv2
-    cap = cv2.VideoCapture(camera_index)
-    if not cap.isOpened():
-        raise RuntimeError(f"Could not open camera index {camera_index}")
 
-    print(f"Reading frames directly from camera index {camera_index} (Ctrl+C to stop)...")
+    Uses the real CSI Pi camera by default (camera_index=None); pass a
+    USB camera index instead for dev-machine testing off the Pi.
+    """
+    if camera_index is None:
+        camera = open_picamera()
+        capture_fn = capture_picamera_frame
+        print("Reading frames from the CSI Pi Camera Module 3 (Ctrl+C to stop)...")
+    else:
+        camera = open_usb_camera(camera_index)
+        capture_fn = capture_usb_camera_frame
+        print(f"Reading frames from USB camera index {camera_index} (dev-machine fallback, Ctrl+C to stop)...")
+
     try:
         while True:
-            frame = capture_camera_frame(cap)
+            frame = capture_fn(camera)
             try:
                 detection = detect_animal(model, frame)
             except Exception as e:
@@ -166,7 +202,10 @@ def run_camera_loop(model, camera_index, sio):
                 except Exception as e:
                     print(f"Emit error ({e}) -- continuing without the dashboard")
     finally:
-        cap.release()
+        if camera_index is None:
+            camera.stop()
+        else:
+            camera.release()
 
 
 def main():
@@ -174,14 +213,20 @@ def main():
     parser.add_argument("--dashboard-url", default="http://127.0.0.1:5001")
     parser.add_argument("--model-path", default=DEFAULT_MODEL_PATH)
     parser.add_argument(
+        "--picamera", action="store_true",
+        help="Read frames directly from the rover's real CSI camera (Pi Camera Module 3) "
+             "instead of waiting on the sim/dashboard to push them. The dashboard "
+             "connection becomes optional (best-effort) in this mode. Use this on the Pi.",
+    )
+    parser.add_argument(
         "--camera-index", type=int, default=None,
-        help="Read frames directly from this local camera instead of waiting on the "
-             "sim/dashboard to push them -- see module docstring. The dashboard "
-             "connection becomes optional (best-effort) in this mode.",
+        help="Dev-machine fallback: read frames from this USB/UVC webcam index instead of "
+             "the CSI Pi camera -- for testing detection logic off the Pi. Ignored if "
+             "--picamera is also passed.",
     )
     args = parser.parse_args()
 
-    if args.camera_index is not None:
+    if args.picamera or args.camera_index is not None:
         model = YOLO(args.model_path)
         print(f"Loaded YOLO model from {args.model_path}")
         sio = socketio.Client()
@@ -191,7 +236,8 @@ def main():
         except Exception as e:
             print(f"Dashboard not reachable ({e}) -- continuing without it, camera mode doesn't need it")
             sio = None
-        run_camera_loop(model, args.camera_index, sio)
+        camera_index = None if args.picamera else args.camera_index
+        run_camera_loop(model, sio, camera_index=camera_index)
         return
 
     sio = socketio.Client()

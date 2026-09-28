@@ -1,19 +1,18 @@
-"""Real-hardware navigation loop: GPS -> bearing -> heading controller ->
-motor driver. Run this ON THE ROVER (Raspberry Pi 5), not in the sim.
+"""Real-hardware navigation loop: GPS -> bearing -> Ackermann controller
+-> ESP32 (throttle + steering). Run this ON THE ROVER (Raspberry Pi 5),
+not in the sim.
 
-This is the actual "does the navigation pipeline work on hardware" test
--- it ties together every piece that currently only has a placeholder:
-    gps_feed.read_gps_fix() / read_compass_heading_deg()   [placeholder]
+    gps_feed.read_gps_fix() / read_compass_heading_deg()  [real, reads the ESP32 link]
         -> paws_nav.bearing.bearing_deg()                  [real, tested]
-        -> paws_nav.heading_controller.compute_motor_commands()  [real, tested]
-        -> motor_driver.send_motor_command()               [placeholder]
-
-Nothing in the middle two steps needs to change once the placeholders
-are replaced with real sensor/motor code -- that's the whole point of
-keeping paws_nav pure and hardware-agnostic.
+        -> paws_nav.heading_controller.compute_ackermann_command()  [real, tested]
+        -> motor_driver.send_motor_command()               [real, writes to the ESP32 link]
 
 Usage:
     python scripts/heading_bridge.py --target-lat 42.3875 --target-lon -72.5290
+
+Before trusting this on the actual rover, read
+esp32_firmware/PROTOCOL.md's "Known unverified assumptions" section --
+the ESC neutral point and steering sign both need a bench check first.
 """
 
 import argparse
@@ -23,27 +22,38 @@ import time
 sys.path.insert(0, "..")  # so `paws_nav` resolves when run from scripts/
 
 from paws_nav.bearing import bearing_deg, haversine_distance
-from paws_nav.heading_controller import compute_motor_commands
+from paws_nav.heading_controller import compute_ackermann_command
 
 import gps_feed
 import motor_driver
 
-ARRIVAL_RADIUS_M = 1.0  # stop once within this distance of the target
+ARRIVAL_RADIUS_M = 2.0  # consumer GPS accuracy is often +/-3-5m -- don't set this tighter than that
 LOOP_HZ = 2.0
-BASE_SPEED = 0.6
+BASE_THROTTLE = 0.3  # conservative for a first bench/yard test -- raise once behavior is confirmed correct
 KP = 1.0
+MAX_STEERING_DEG = 30.0  # must match motor_driver.MAX_STEERING_DEG and the ESP32 firmware
 
 
 def run(target_lat, target_lon):
-    print(f"Navigating toward ({target_lat}, {target_lon}) -- placeholder GPS/compass/motor I/O.")
-    print("Replace gps_feed.py and motor_driver.py's internals once hardware is wired up; nothing here needs to change.")
+    print(f"Navigating toward ({target_lat}, {target_lon}).")
+    print("Waiting for a GPS fix and enough movement to compute a heading...")
 
     period_s = 1.0 / LOOP_HZ
     try:
         while True:
-            lat, lon = gps_feed.read_gps_fix()
+            fix = gps_feed.read_gps_fix()
             heading_deg = gps_feed.read_compass_heading_deg()
 
+            if fix is None or heading_deg is None:
+                # No fix yet, or not enough movement yet to know which
+                # way we're facing -- hold still rather than guess.
+                motor_driver.send_motor_command(0.0, 0.0)
+                reason = "no GPS fix yet" if fix is None else "heading unknown (need more movement)"
+                print(f"Waiting ({reason})...")
+                time.sleep(period_s)
+                continue
+
+            lat, lon = fix
             distance_m = haversine_distance(lat, lon, target_lat, target_lon)
             if distance_m <= ARRIVAL_RADIUS_M:
                 print(f"Arrived (within {ARRIVAL_RADIUS_M} m). Stopping.")
@@ -51,13 +61,14 @@ def run(target_lat, target_lon):
                 return
 
             target_bearing = bearing_deg(lat, lon, target_lat, target_lon)
-            left_cmd, right_cmd = compute_motor_commands(
+            throttle, steering_deg = compute_ackermann_command(
                 current_heading_deg=heading_deg,
                 target_bearing_deg=target_bearing,
-                base_speed=BASE_SPEED,
+                base_throttle=BASE_THROTTLE,
                 kp=KP,
+                max_steering_deg=MAX_STEERING_DEG,
             )
-            motor_driver.send_motor_command(left_cmd, right_cmd)
+            motor_driver.send_motor_command(throttle, steering_deg)
 
             print(
                 f"pos=({lat:.6f},{lon:.6f})  heading={heading_deg:.1f} deg  "

@@ -45,8 +45,11 @@ matches what's been tested — flag it if the Pi ships something older).
 
 ### 1.3 Create and activate a virtual environment
 
+`--system-site-packages` is needed so the venv can see `picamera2`
+(installed system-wide in step 1.7, since it can't be `pip install`ed):
+
 ```bash
-python3 -m venv ~/paws_venv
+python3 -m venv ~/paws_venv --system-site-packages
 source ~/paws_venv/bin/activate
 ```
 
@@ -82,6 +85,19 @@ ls -lh PAWS_Rover/paws-dashboard/yolov8n.pt
 This is `detection_worker.py`'s default model path. If it's missing,
 copy it over from the dev machine or re-download the `yolov8n.pt`
 weights from Ultralytics.
+
+### 1.7 Install picamera2 (system package, not pip)
+
+```bash
+sudo apt update
+sudo apt install -y python3-picamera2
+```
+
+`picamera2` needs the Pi's system `libcamera` stack, so it can't be
+installed via `pip install` inside the venv — this is why the venv in
+step 1.3 was created with `--system-site-packages`. If you already
+created the venv without that flag, delete and recreate it
+(`rm -rf ~/paws_venv`, then redo step 1.3).
 
 ---
 
@@ -155,64 +171,105 @@ for _ in range(20):
 
 ---
 
-## 5. Placeholder glue scripts (fill in as hardware gets wired up)
+## 5. The real architecture: ESP32 as the sensor/motor hub
 
-Three of the four real blockers now have placeholder scripts in
-`nav/scripts/` so the pipeline can be exercised end-to-end on the Pi
-today, with clearly marked `TODO`s for exactly where to drop in the
-real sensor/motor code once wiring is finalized. **Nothing in the
-tested `paws_nav/` algorithm modules had to change** — every placeholder
-just calls the same functions real hardware will call.
+GPS and the IMU are both wired to the ESP32 (not the Pi), and the ESP32
+also drives the ESC + steering servo directly. So the ESP32 is the hub
+for everything, talking to the Pi over one USB serial link. See
+`esp32_firmware/` at the repo root:
 
-- **`gps_feed.py`** — `read_gps_fix()` (lat/lon) and
-  `read_compass_heading_deg()` (rover's own facing direction, needed by
-  `heading_controller` separately from GPS position). Both currently
-  return fixed fake values. TODO comments in the file show the NEO-6M
-  serial/NMEA parsing to drop in, and the IMU/magnetometer read (or
-  GPS-course-over-ground fallback) for heading.
-- **`motor_driver.py`** — `send_motor_command(left_cmd, right_cmd)`
-  currently just logs to the console. TODO comments show both realistic
-  options: serial to an ESP32 (the "ESP32-facing ROS node"
-  `heading_controller.py`'s own docstring already anticipates), or
-  direct GPIO/PWM via `gpiozero`.
-- **`heading_bridge.py`** — the actual real-hardware navigation loop:
-  reads GPS + heading (`gps_feed`), computes a target bearing
-  (`paws_nav.bearing.bearing_deg`), computes motor commands
-  (`paws_nav.heading_controller.compute_motor_commands`), and sends them
-  (`motor_driver`). Run it now with placeholder I/O to confirm the whole
-  chain executes on the Pi without errors:
+- **`esp32_firmware/paws_rover_firmware/paws_rover_firmware.ino`** —
+  flash this to the ESP32 (Arduino IDE or PlatformIO). Reads GPS
+  (GPIO16/17) and the BMI270 IMU (I2C, GPIO21/22, best-effort), drives
+  the ESC (GPIO18) and steering servo (GPIO19) via standard RC PWM, and
+  speaks the protocol below to the Pi over USB. Requires the
+  `TinyGPSPlus`, `ESP32Servo`, `Adafruit BMI270`, and
+  `Adafruit Unified Sensor` Arduino libraries (Library Manager).
+- **`esp32_firmware/PROTOCOL.md`** — the exact serial protocol (one
+  line per message, `GPS,<lat>,<lon>` / `IMU,...` from the ESP32,
+  `CMD,<throttle>,<steering_deg>` from the Pi). **Read this before
+  touching the firmware or the Pi-side code** — both sides must agree
+  on it exactly. Also documents the failsafe (ESP32 stops the motors if
+  it doesn't hear a command for 1 second) and two things that are
+  **not yet verified and must be bench-tested with wheels off the
+  ground**: the ESC's neutral throttle point, and the steering sign.
+
+### Why there's no direct compass heading
+
+The BMI270 is accelerometer + gyroscope only — no magnetometer — so
+nothing on the rover can give an absolute compass heading directly.
+`gps_feed.py` computes heading from two consecutive GPS fixes instead
+(course over ground), which only works once the rover has moved a
+meaningful distance and returns `None` otherwise. `heading_bridge.py`
+holds the rover still (`throttle=0`) whenever a fix or heading isn't
+available yet, rather than guessing.
+
+### Rover shape: throttle + steering, not left/right wheels
+
+One drive motor (the ESC) and one steering servo — not two
+independently-driven wheels. `heading_controller.py` gained a new
+`compute_ackermann_command()` alongside the original
+`compute_motor_commands()` (kept for any future differential-drive use)
+specifically for this — it outputs `(throttle, steering_deg)` instead
+of `(left_cmd, right_cmd)`.
+
+### The Pi-side scripts (now real, not placeholders)
+
+- **`esp32_link.py`** (new) — owns the one shared serial connection to
+  the ESP32 (default `/dev/ttyUSB0` @ 115200 baud — **not yet confirmed
+  against the real hardware**, run `ls /dev/tty*` before/after plugging
+  in the ESP32 to check). A background thread continuously parses
+  incoming `GPS`/`IMU` lines; `gps_feed.py` and `motor_driver.py` both
+  read/write through this same connection.
+- **`gps_feed.py`** — `read_gps_fix()` returns the ESP32's latest
+  relayed fix, or `None` if none has arrived yet.
+  `read_compass_heading_deg()` returns the course-over-ground heading,
+  or `None` if there isn't enough movement yet to compute one.
+- **`motor_driver.py`** — `send_motor_command(throttle, steering_deg)`
+  sends a real `CMD` line over the ESP32 link. Run its bench self-test
+  **with the wheels off the ground** before trusting it on the rover:
   ```bash
   cd PAWS_Rover/nav/scripts
-  python heading_bridge.py --target-lat 42.3875 --target-lon -72.5290
+  python motor_driver.py
   ```
-  Once `gps_feed.py`/`motor_driver.py` are filled in with real
-  hardware, this script needs **no changes** to start actually driving.
-- **`detection_worker.py`** — now also supports `--camera-index`, which
-  reads frames directly from a local camera in its own loop instead of
-  requiring the dashboard to relay sim frames. This closes the
-  dashboard-dependency gap flagged earlier: detection now works whether
-  or not the dashboard is up.
+- **`heading_bridge.py`** — the real navigation loop: GPS/heading →
+  `bearing.bearing_deg()` → `compute_ackermann_command()` →
+  `motor_driver.send_motor_command()`. This is the actual "drive to a
+  GPS coordinate" test:
   ```bash
-  python detection_worker.py --camera-index 0
+  cd PAWS_Rover/nav/scripts
+  python heading_bridge.py --target-lat <lat> --target-lon <lon>
   ```
-  Currently uses `cv2.VideoCapture` (works with any USB/UVC webcam
-  today) — swap for `picamera2` in `capture_camera_frame()` if the real
-  rover camera turns out to be a CSI ribbon camera instead of USB.
+- **`detection_worker.py`** — now supports `--picamera` (the real CSI
+  Pi Camera Module 3, confirmed hardware) as well as `--camera-index`
+  (a USB webcam, dev-machine fallback for testing without the Pi):
+  ```bash
+  python detection_worker.py --picamera
+  ```
+  `picamera2` isn't a normal pip package — install it on the Pi via
+  `sudo apt install -y python3-picamera2` (it needs the system
+  `libcamera` stack, which pip can't provide).
 
 ## 6. What's still a real gap
 
-1. **No real obstacle map.** A* currently consumes a hand-typed
-   obstacle list. Per your earlier call, the plan for the hardware demo
-   is a one-time pre-survey of the real obstacle field, in the same
+1. **Bench verification, not yet done**: ESC neutral-throttle point and
+   steering sign (see `PROTOCOL.md`) — both need a physical test with
+   the wheels off the ground before a real driving attempt.
+2. **GPS baud rate to the NEO-6M** is set to 9600 in the firmware (the
+   module's default) but wasn't confirmed by the hardware team — if GPS
+   data never arrives, check this first.
+3. **Camera FPS at the resolution actually used** hasn't been
+   benchmarked on this specific unit yet — do this before the live demo,
+   not during it.
+4. **No real obstacle map.** A* currently consumes a hand-typed
+   obstacle list. The plan for the hardware demo is a one-time
+   pre-survey of the real obstacle field, in the same
    `CircleObstacle`/`BoxObstacle` format `path_planning.py` already
    expects — a manual measurement task, not code.
-2. **Real-time obstacle sensing** (camera-based or a range sensor +
+5. **Real-time obstacle sensing** (camera-based or a range sensor +
    VFH) is not needed for the pre-surveyed-map demo scope, but remains
    the honest next step if the rover ever needs to handle an obstacle
    that wasn't in that survey.
-3. Every placeholder above needs its `TODO` filled in with the actual
-   part numbers/protocols once wiring is finalized — tracked in each
-   file, not duplicated here.
 
 ---
 
@@ -220,6 +277,6 @@ just calls the same functions real hardware will call.
 
 - The navigation math is portable and correct on the Pi's real hardware/OS — not just the dev machine.
 - The dashboard and YOLO inference both run natively on the Pi at usable speed.
-- The full GPS → bearing → heading-controller → motor-command chain executes correctly end-to-end on the Pi, with placeholder I/O standing in for real sensors/motors.
-- Detection no longer requires the dashboard to be running.
-- It does **not** yet prove the rover can autonomously navigate anything for real, because the placeholders return fake data / just log instead of touching real hardware. Don't present a passing run here as "navigation pipeline works on hardware" without that caveat — it proves the software chain is correct and wired together, not that real sensors/motors are integrated yet.
+- The full GPS → bearing → Ackermann-controller → ESP32 chain is real code end-to-end, not placeholders — it will actually attempt to drive the rover once the ESP32 firmware is flashed and the bench checks (item 1 above) pass.
+- Detection no longer requires the dashboard to be running, and reads the real CSI camera.
+- **What's not yet proven**: that the bench checks (ESC neutral point, steering sign) are correct, that the GPS baud rate is right, and that the camera hits the FPS target — all three are fast to check but haven't been checked yet. Do them before the first real driving attempt, not after something drives in the wrong direction.
