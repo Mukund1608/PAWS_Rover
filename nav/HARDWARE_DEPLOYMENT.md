@@ -240,6 +240,47 @@ of `(left_cmd, right_cmd)`.
   cd PAWS_Rover/nav/scripts
   python heading_bridge.py --target-lat <lat> --target-lon <lon>
   ```
+
+### First test tonight: bench check, then an open-loop box drive (no GPS)
+
+GPS needs open sky and hasn't been tested at all yet, so don't start
+with `heading_bridge.py` — run these two steps first, indoors, to
+verify the motor/steering/ESP32 chain in isolation:
+
+**Step 1 — bench check, wheels off the ground, before anything else:**
+```bash
+cd PAWS_Rover/nav/scripts
+python motor_driver.py
+```
+Confirms two things nobody has verified yet (see `PROTOCOL.md`'s
+"Known unverified assumptions"): that `throttle=0` actually means the
+motor doesn't spin, and that steering moves the correct direction. If
+either is backwards, fix it in `writeMotorOutputs()` in the `.ino`
+firmware (not the Python code) and reflash before continuing.
+
+**Step 2 — `box_test.py`, an open-loop drive test, no GPS involved:**
+```bash
+cd PAWS_Rover/nav/scripts
+python box_test.py
+```
+Sends a timed sequence of drive-straight / curve-left commands
+directly to the ESP32 — no GPS, no heading feedback, nothing beyond
+what step 1 already confirmed works. This is the "does it drive itself
+through a simple pattern" test for tonight, entirely decoupled from the
+GPS-dependent `heading_bridge.py`.
+
+**Important**: this rover steers like a car (one throttle + one
+steering servo), not a tank — it cannot pivot in place. "Turning left"
+in this test means driving forward with the wheels angled left, so the
+resulting path is a rounded rectangle, not four sharp 90° corners.
+`box_test.py`'s `TURN_DURATION_S` is an untuned guess for how long that
+takes to come around ~90° — watch the first run and adjust it by eye,
+don't expect a clean square immediately. Run it somewhere clear, with
+someone ready to Ctrl+C or cut power — it has no obstacle awareness and
+no stopping condition besides time.
+
+Only move on to `heading_bridge.py` (real GPS-driven navigation,
+outdoors, open sky required) once both of the above look correct.
 - **`detection_worker.py`** — now supports `--picamera` (the real CSI
   Pi Camera Module 3, confirmed hardware) as well as `--camera-index`
   (a USB webcam, dev-machine fallback for testing without the Pi):

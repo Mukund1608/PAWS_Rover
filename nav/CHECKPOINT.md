@@ -396,6 +396,16 @@ What got built in response, all real code now (not placeholders):
 
 **Still explicitly not done / not yet verified** (see `HARDWARE_DEPLOYMENT.md` section 6 for the full current list): ESC neutral-point and steering-sign bench checks, GPS baud rate confirmation against the real NEO-6M, camera FPS benchmark at the real operating resolution, the real obstacle survey, and real-time obstacle sensing (still correctly out of scope for the pre-surveyed-map demo).
 
+### Found and fixed a real deadlock in `heading_bridge.py` (same night, before any hardware test)
+
+Caught this reviewing the chain end-to-end, not from a live test: heading only becomes known once the rover has moved (course-over-ground, no magnetometer), but the loop held `throttle=0` whenever heading was unknown — meaning it would never move at all, since moving is the only way heading is ever established. Fixed by driving straight and slow ("bootstrapping") whenever a GPS fix exists but heading doesn't yet, switching to normal closed-loop steering the moment a heading estimate becomes available. Committed as `c74f18a`.
+
+### `box_test.py` (new) — open-loop test, no GPS, for tonight specifically
+
+You asked for a way to test indoors before GPS is in play: drive straight, curve left, repeat — tracing a box (rounded, not sharp-cornered, since this is Ackermann/car-style steering and can't pivot in place). Sends timed throttle/steering commands directly to the ESP32 via `motor_driver.py`, nothing GPS/heading related at all. `TURN_DURATION_S` is an explicit untuned guess (how long a curve takes to come around ~90° depends on speed/wheelbase, neither characterized yet) — meant to be adjusted by eye after watching the first run.
+
+**Recommended order for tonight, added to `HARDWARE_DEPLOYMENT.md`**: (1) `motor_driver.py`'s bench self-test, wheels off the ground, to check the ESC neutral point and steering sign — both still unverified; (2) `box_test.py` to confirm the rover actually drives a sensible pattern indoors; (3) only then `heading_bridge.py` outdoors with real GPS. Not yet committed as of this note.
+
 ## Git workflow (read this first when resuming)
 
 `main` is kept demo-ready at all times — a teammate also pushes to it directly, and it should always reflect a working, presentable state. New feature work happens on branches, merged back once verified. Check `git branch --show-current` on resume; don't assume you're on `main`.
