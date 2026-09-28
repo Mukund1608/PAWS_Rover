@@ -30,26 +30,40 @@ import motor_driver
 ARRIVAL_RADIUS_M = 2.0  # consumer GPS accuracy is often +/-3-5m -- don't set this tighter than that
 LOOP_HZ = 2.0
 BASE_THROTTLE = 0.3  # conservative for a first bench/yard test -- raise once behavior is confirmed correct
+BOOTSTRAP_THROTTLE = 0.25  # slower still -- used only while driving blind, see run()'s comment below
 KP = 1.0
 MAX_STEERING_DEG = 30.0  # must match motor_driver.MAX_STEERING_DEG and the ESP32 firmware
 
 
 def run(target_lat, target_lon):
     print(f"Navigating toward ({target_lat}, {target_lon}).")
-    print("Waiting for a GPS fix and enough movement to compute a heading...")
+    print("Waiting for a GPS fix...")
 
     period_s = 1.0 / LOOP_HZ
     try:
         while True:
             fix = gps_feed.read_gps_fix()
-            heading_deg = gps_feed.read_compass_heading_deg()
 
-            if fix is None or heading_deg is None:
-                # No fix yet, or not enough movement yet to know which
-                # way we're facing -- hold still rather than guess.
+            if fix is None:
+                # No fix at all yet -- genuinely nothing to do but wait.
                 motor_driver.send_motor_command(0.0, 0.0)
-                reason = "no GPS fix yet" if fix is None else "heading unknown (need more movement)"
-                print(f"Waiting ({reason})...")
+                print("Waiting (no GPS fix yet)...")
+                time.sleep(period_s)
+                continue
+
+            heading_deg = gps_feed.read_compass_heading_deg()
+            if heading_deg is None:
+                # Have a fix, but not enough movement yet to compute a
+                # course-over-ground heading (see gps_feed.py -- there's
+                # no magnetometer on this rover). Heading can ONLY
+                # become known by actually moving, so sitting still
+                # here would deadlock forever: no movement -> no
+                # heading -> no throttle -> no movement. Drive straight
+                # and slow instead, purely to rack up enough distance
+                # for a heading estimate -- steering corrections start
+                # as soon as one exists, next loop iteration onward.
+                motor_driver.send_motor_command(BOOTSTRAP_THROTTLE, 0.0)
+                print("Bootstrapping heading -- driving straight until enough movement to compute one...")
                 time.sleep(period_s)
                 continue
 
