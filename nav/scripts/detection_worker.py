@@ -141,12 +141,17 @@ def open_picamera(resolution=(1280, 720)):
 
 
 def capture_picamera_frame(picam2):
-    """Grab one frame from the CSI Pi camera. `picamera2` returns RGB;
-    detect_animal (and the model) expect BGR, same convention as every
-    other frame source in this codebase (cv2, the sim's onboard render).
+    """Grab one frame from the CSI Pi camera. detect_animal (and the
+    model) expect BGR, same convention as every other frame source in
+    this codebase (cv2, the sim's onboard render).
+
+    picamera2's "RGB888" format (what open_picamera configures) is
+    documented as B,G,R-ordered in memory despite the name, so the array
+    is already what the model wants -- no channel flip. (This used to flip
+    it, which handed the model red/blue-swapped images.) If detections
+    look wrong, check colours with obstacle_demo.py's live view.
     """
-    frame_rgb = picam2.capture_array()
-    return frame_rgb[:, :, ::-1]  # RGB -> BGR
+    return picam2.capture_array()
 
 
 def open_usb_camera(camera_index):

@@ -21,13 +21,15 @@ import esp32_link
 MAX_STEERING_DEG = 30.0  # must match compute_ackermann_command's max_steering_deg
 
 
-def send_motor_command(throttle, steering_deg):
+def send_motor_command(throttle, steering_deg, verbose=True):
     """Send one throttle/steering command cycle to the real rover.
 
     Args:
         throttle: normalized speed in [-1.0, 1.0], straight from
             heading_controller.compute_ackermann_command().
         steering_deg: steering angle in [-MAX_STEERING_DEG, MAX_STEERING_DEG].
+        verbose: print each command. Callers that already log their own
+            per-frame status (e.g. obstacle_demo.py) pass False.
 
     Must be called continuously (e.g. from heading_bridge.py's loop),
     not just once -- the ESP32 firmware stops the motors if it doesn't
@@ -36,7 +38,8 @@ def send_motor_command(throttle, steering_deg):
     throttle = max(-1.0, min(1.0, float(throttle)))
     steering_deg = max(-MAX_STEERING_DEG, min(MAX_STEERING_DEG, float(steering_deg)))
     esp32_link.get_link().send_command(throttle, steering_deg)
-    print(f"[motor_driver] throttle={throttle:+.2f}  steering={steering_deg:+.1f} deg")
+    if verbose:
+        print(f"[motor_driver] throttle={throttle:+.2f}  steering={steering_deg:+.1f} deg")
 
 
 def stop():
