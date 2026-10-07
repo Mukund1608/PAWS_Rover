@@ -279,8 +279,29 @@ don't expect a clean square immediately. Run it somewhere clear, with
 someone ready to Ctrl+C or cut power — it has no obstacle awareness and
 no stopping condition besides time.
 
+**Step 3 (optional) — `lawnmower_circuit.py`, the box test's bigger
+sibling.** Straight strips joined by U-turns that alternate left and
+right, so the path snakes like a lawnmower pass. Same idea as the box
+test (open-loop, no GPS, no obstacle sensing), and only the shape
+differs. It is not the search algorithm.
+
+```bash
+cd PAWS_Rover/nav/scripts
+python lawnmower_circuit.py --dry-run     # prints the plan and total time, never touches the ESP32
+python lawnmower_circuit.py --strips 2    # tune the U-turn first: one turn only
+python lawnmower_circuit.py               # full circuit (4 strips by default)
+```
+
+Each U-turn is two quarter-turns at full lock. With `--strips 2`, check
+the rover comes out of the turn heading back **parallel** to where it
+started, and adjust `--turn-s` until it does (the default 1.5 s is an
+untuned guess, same as the box test). Then add strips, and use
+`--spacing-s` to widen the gap between strips (the gap is about twice the
+turning radius plus whatever `--spacing-s` adds). Same safety rules as the
+box test: clear area, a hand on the power switch.
+
 Only move on to `heading_bridge.py` (real GPS-driven navigation,
-outdoors, open sky required) once both of the above look correct.
+outdoors, open sky required) once the above look correct.
 - **`detection_worker.py`** — now supports `--picamera` (the real CSI
   Pi Camera Module 3, confirmed hardware) as well as `--camera-index`
   (a USB webcam, dev-machine fallback for testing without the Pi):
