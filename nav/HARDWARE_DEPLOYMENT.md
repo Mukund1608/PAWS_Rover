@@ -300,6 +300,35 @@ untuned guess, same as the box test). Then add strips, and use
 turning radius plus whatever `--spacing-s` adds). Same safety rules as the
 box test: clear area, a hand on the power switch.
 
+**Step 4 (optional) — `lawnmower_with_detection.py`: the lawnmower circuit
+and camera detection in one run.** One process owns the camera, runs the
+same pet/obstacle detection as `obstacle_demo.py`, and plays the
+`lawnmower_circuit.py` plan at the same time. (The two can't be run as
+separate scripts: both write to the ESP32 link, and the camera only opens
+once.) Stop the team interface first, since it holds the camera.
+
+```bash
+cd PAWS_Rover/nav
+python scripts/lawnmower_with_detection.py                       # dry run: camera + live view, plan's clock runs, no motor commands
+python scripts/lawnmower_with_detection.py --strips 2 --drive    # drive a short version
+```
+
+- **Path clear:** the plan keeps running.
+- **Obstacle ahead:** the rover **stops and the plan's clock pauses with
+  it**, then carries on from the same spot when the path clears. It does
+  not swerve, because the plan is open-loop (timed commands) and a detour
+  would leave the rest of the pattern in the wrong place.
+- **Blocked longer than `--max-wait-s`** (default 15 s, e.g. a chair that
+  never moves): it gives up and ends the run.
+- **A pet gets close:** it stops and ends the run.
+- Uses the same flags as the two scripts it combines (`--strips`,
+  `--turn-s`, ... and `--near-start`, `--near-stop`, `--swap-rb`, ...). The
+  avoid/stop lines need tuning first, per `OBSTACLE_DEMO.md`.
+- Full run order, caveats and what to report back: `LAWNMOWER_WITH_DETECTION.md`.
+- Ultrasonic is not part of this script. Camera only: walls, boxes and cones
+  are invisible to it, and it is open-loop and untuned, so use a clear area,
+  furniture and people as the obstacles, and a hand on the power switch.
+
 Only move on to `heading_bridge.py` (real GPS-driven navigation,
 outdoors, open sky required) once the above look correct.
 - **`detection_worker.py`** — now supports `--picamera` (the real CSI
