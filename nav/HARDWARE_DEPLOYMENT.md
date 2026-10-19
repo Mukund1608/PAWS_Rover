@@ -122,6 +122,8 @@ signal.
 
 ---
 
+> **AI HAT:** detection runs on the Pi's CPU by default. To run it on the Hailo AI HAT instead, see `HAILO_SETUP.md` (it has to be checked on the Pi first).
+
 ## 3. Run the dashboard (real, not sim-specific)
 
 ```bash

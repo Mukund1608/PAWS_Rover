@@ -57,6 +57,8 @@ otherwise after seeing this result.
 
 ## Test 1: YOLO inference speed (no camera needed)
 
+> This times the **CPU**. To compare against the Hailo AI HAT, run `scripts/hailo_check.py` (see `HAILO_SETUP.md`); it times both.
+
 This times the model on camera-sized frames, in four combinations:
 1 thread vs 4 threads (the worker is currently hard-coded to 1) and two input
 sizes (640 is the default; 960 helps small, distant dogs but is slower).
