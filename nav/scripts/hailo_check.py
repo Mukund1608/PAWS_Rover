@@ -94,11 +94,11 @@ def main():
         raw = getattr(locals().get("hailo"), "last_raw", None)
         if raw is not None:
             print(f"  raw output was: {describe_raw(raw)}")
-        print("\nRESULT: FAIL. Stay on the CPU (the default). Send this output to whoever maintains the code.")
+        print("\nRESULT: FAIL. The demos will use the CPU on their own (the startup self-check refuses a HAT that fails). Send this output to whoever maintains the code.")
         return 1
     if getattr(hailo, "_using_fallback", False):
         print("  The HAT failed at runtime and it fell back to the CPU, see the warning above.")
-        print("\nRESULT: FAIL. Stay on the CPU (the default).")
+        print("\nRESULT: FAIL. The demos will use the CPU on their own.")
         return 1
     print(f"  model: {hailo.hef_path}")
     for label, conf, _ in hailo_dets:
@@ -118,8 +118,8 @@ def main():
         print("\nRESULT: PASS. Nothing to switch on: the demos use the HAT by default (PAWS_BACKEND=auto) and "
               "run this same check at startup. Their first lines should say 'Hailo AI HAT backend ... self-check passed'.")
         return 0
-    print("\nRESULT: FAIL. The HAT's detections don't match the CPU's well enough. Stay on the CPU (the default) "
-          "and send this output to whoever maintains the code.")
+    print("\nRESULT: FAIL. The HAT's detections don't match the CPU's well enough. The demos will use the CPU "
+          "on their own (the startup self-check refuses a HAT like this). Send this output to whoever maintains the code.")
     return 1
 
 
