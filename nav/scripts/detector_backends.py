@@ -6,31 +6,39 @@ It returns an object with the two things the rest of the code uses,
 detects (obstacle_demo.py, lawnmower_with_detection.py, eval_detection.py,
 detection_worker.py) works unchanged whichever backend is behind it.
 
-Which backend: the PAWS_BACKEND environment variable.
-    cpu     (default) the Ultralytics model on the CPU, exactly as before.
-    auto    use the Hailo AI HAT if it works; otherwise print why and use the CPU.
-    hailo   use the HAT or fail loudly (for testing).
-PAWS_HEF=/path/to/model.hef picks the compiled model. Otherwise it looks in
-/usr/share/hailo-models (installed by `sudo apt install hailo-all`), tries
-the YOLOv8 models there in order, and uses the first that loads: a .hef is
-compiled for one chip (Hailo-8L or Hailo-8), so the wrong one fails to load.
+By default (`auto`) it uses the HAT when it can, and checks it first:
+  1. If there's no sign of a HAT (no /dev/hailo* device, no hailo_platform
+     package, no PAWS_HEF), it quietly uses the CPU model. Laptops land here.
+  2. Otherwise it loads a compiled YOLOv8 model onto the HAT. A .hef is
+     compiled for one chip (Hailo-8L or Hailo-8), so the wrong one won't
+     load; it tries the models in /usr/share/hailo-models in turn.
+  3. SELF-CHECK. The HAT code could not be tested against a real HAT when it
+     was written, and a wrong box format would not raise an error: the HAT
+     would just return wrong boxes. So before trusting it, the same sample
+     photo (the bus photo that ships with ultralytics) goes through the HAT
+     and through the CPU model, and the HAT is used only if it finds the
+     CPU's confident detections (same class, overlapping box). If not, it
+     says so and uses the CPU.
+  4. If the HAT fails later (a HailoRT error, an unexpected output format),
+     it warns once and falls back to the CPU for the rest of the run.
 
-The default is `cpu` on purpose: the Hailo path could not be tested on the
-development machine. Run scripts/hailo_check.py on the Pi first. It compares
-the HAT's detections with the CPU's on a sample photo and times both. Once
-that passes, `export PAWS_BACKEND=auto`.
+Settings (environment variables):
+    PAWS_BACKEND=auto (default) | cpu | hailo
+        cpu    never touch the HAT.
+        hailo  HAT only, fail loudly, and no self-check unless
+               PAWS_HAILO_VALIDATE=1 (this is what hailo_check.py uses).
+    PAWS_HAILO_VALIDATE=0   skip the self-check in auto mode (not advised).
+    PAWS_HEF=/path/model.hef   use this compiled model.
+    PAWS_HAILO_CHECK_IMAGE=/path/photo.jpg   use a different photo for the self-check.
 
-If the HAT path fails at runtime (a HailoRT error, an unexpected output
-format), it prints a warning once and falls back to the CPU model for the
-rest of the run instead of crashing.
-
-Note the HAT runs a compiled model from Hailo's model zoo (YOLOv8s on the
+The HAT runs a compiled model from Hailo's model zoo (YOLOv8s on the
 installed set), not our yolov8n.pt, so results differ slightly from the CPU
 path. Re-run the confusion matrix with whichever backend the demo uses.
 """
 
 import atexit
 import glob
+import importlib.util
 import os
 import sys
 import types
@@ -40,7 +48,7 @@ from PIL import Image
 
 # So `paws_nav` resolves whichever directory the importing script is run from.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from paws_nav.detection_geometry import PAD_VALUE, letterbox_params, nms_output_to_boxes  # noqa: E402
+from paws_nav.detection_geometry import PAD_VALUE, agreement, letterbox_params, nms_output_to_boxes  # noqa: E402
 
 COCO80 = [
     "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light",
@@ -177,15 +185,86 @@ class HailoYolo:
         return [types.SimpleNamespace(boxes=[_Box(c, s, xyxy) for c, s, xyxy in boxes])]
 
 
-def YOLO(model_path, backend=None, hef=None):  # noqa: N802 -- mirrors ultralytics' YOLO name on purpose
+def _hailo_device_present():
+    return bool(glob.glob("/dev/hailo*"))
+
+
+def _hailo_importable():
+    if "hailo_platform" in sys.modules:
+        return True
+    try:
+        return importlib.util.find_spec("hailo_platform") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _sample_image():
+    override = os.environ.get("PAWS_HAILO_CHECK_IMAGE")
+    if override and os.path.exists(override):
+        return override
+    try:
+        import ultralytics
+
+        path = os.path.join(os.path.dirname(ultralytics.__file__), "assets", "bus.jpg")
+        return path if os.path.exists(path) else None
+    except ImportError:
+        return None
+
+
+def _detections(model, frame_bgr, conf=0.35):
+    out = []
+    for box in model.predict(source=frame_bgr, verbose=False, conf=conf)[0].boxes:
+        out.append((model.names[int(box.cls[0].item())], float(box.conf[0].item()), tuple(box.xyxy[0].tolist())))
+    return out
+
+
+_VALIDATED = {}  # hef path -> (ok, message), so a process checks each model once
+
+
+def validate_hailo(hailo_model, model_path):
+    """Run a sample photo through the HAT and the CPU and see if they agree.
+    Returns (ok, message)."""
+    key = hailo_model.hef_path
+    if key in _VALIDATED:
+        return _VALIDATED[key]
+    result = _validate_hailo(hailo_model, model_path)
+    _VALIDATED[key] = result
+    return result
+
+
+def _validate_hailo(hailo_model, model_path):
+    image_path = _sample_image()
+    if image_path is None:
+        return False, "no sample photo found to check the HAT against"
+    frame = np.ascontiguousarray(np.array(Image.open(image_path).convert("RGB"))[:, :, ::-1])
+    cpu_dets = _detections(_cpu(model_path), frame)
+    hailo_dets = _detections(hailo_model, frame)
+    if getattr(hailo_model, "_using_fallback", False):
+        return False, "the HAT failed during the check"  # its results above came from the CPU, so they prove nothing
+    matched, total, extra = agreement(cpu_dets, hailo_dets)
+    if total == 0:
+        return False, "the CPU model found nothing on the sample photo, so there is nothing to compare"
+    detail = f"found {matched} of the CPU's {total} confident detections on the sample photo, plus {extra} extra"
+    return matched >= 0.8 * total and extra <= 3, detail
+
+
+def YOLO(model_path, backend=None, hef=None, validate=None):  # noqa: N802 -- mirrors ultralytics' YOLO name on purpose
     """Drop-in for ultralytics' YOLO(model_path). See the module docstring."""
-    backend = (backend or os.environ.get("PAWS_BACKEND") or "cpu").strip().lower()
+    backend = (backend or os.environ.get("PAWS_BACKEND") or "auto").strip().lower()
     if backend not in ("cpu", "auto", "hailo"):
-        raise ValueError(f"PAWS_BACKEND must be cpu, auto or hailo, not {backend!r}")
+        raise ValueError(f"PAWS_BACKEND must be auto, cpu or hailo, not {backend!r}")
     if backend == "cpu":
         return _cpu(model_path)
 
     explicit = hef or os.environ.get("PAWS_HEF")
+    if backend == "auto" and not (explicit or _hailo_device_present() or _hailo_importable()):
+        print(f"{_LOG} CPU backend (no Hailo AI HAT found)")
+        return _cpu(model_path)
+
+    env_validate = os.environ.get("PAWS_HAILO_VALIDATE")
+    if validate is None:
+        validate = (env_validate != "0") if backend == "auto" else (env_validate == "1")
+
     candidates = [explicit] if explicit else find_hefs()
     errors = []
     if not candidates:
@@ -193,12 +272,21 @@ def YOLO(model_path, backend=None, hef=None):  # noqa: N802 -- mirrors ultralyti
     for path in candidates:
         try:
             model = HailoYolo(path, fallback=lambda: _cpu(model_path))
-            print(f"{_LOG} Hailo AI HAT backend: {path}")
-            return model
         except Exception as e:
             errors.append(f"{path}: {e}")
+            continue
+        if not validate:
+            print(f"{_LOG} Hailo AI HAT backend: {path}")
+            return model
+        print(f"{_LOG} checking the Hailo AI HAT against the CPU on a sample photo...")
+        ok, message = validate_hailo(model, model_path)
+        if ok:
+            print(f"{_LOG} Hailo AI HAT backend: {path} (self-check passed: {message})")
+            return model
+        model.close()
+        errors.append(f"{path}: self-check failed ({message})")
     detail = "; ".join(errors)
     if backend == "hailo":
         raise RuntimeError(f"Could not start the Hailo backend: {detail}")
-    print(f"{_LOG} Hailo AI HAT unavailable ({detail}); using the CPU model.")
+    print(f"{_LOG} Not using the Hailo AI HAT ({detail}); using the CPU model.")
     return _cpu(model_path)

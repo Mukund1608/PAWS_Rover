@@ -122,7 +122,7 @@ signal.
 
 ---
 
-> **AI HAT:** detection runs on the Pi's CPU by default. To run it on the Hailo AI HAT instead, see `HAILO_SETUP.md` (it has to be checked on the Pi first).
+> **AI HAT:** detection uses the Hailo AI HAT by default when it's there, after a startup self-check against the CPU, and falls back to the CPU if anything is off. Nothing to switch on; see `HAILO_SETUP.md`.
 
 ## 3. Run the dashboard (real, not sim-specific)
 

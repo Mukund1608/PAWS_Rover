@@ -64,3 +64,22 @@ def iou(a, b):
     inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
     union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
     return inter / union if union > 0 else 0.0
+
+
+def agreement(reference, candidate, min_conf=0.5, iou_threshold=0.5):
+    """How well a candidate detector agrees with a reference on one photo.
+
+    Both are lists of (label, confidence, (x1, y1, x2, y2)). Counts the
+    reference's confident detections that the candidate also found (same
+    label, boxes overlapping), and the confident candidate detections the
+    reference did not have. Returns (matched, total, extra).
+    """
+    confident_ref = [d for d in reference if d[1] >= min_conf]
+    confident_cand = [d for d in candidate if d[1] >= min_conf]
+
+    def found(det, others):
+        return any(o[0] == det[0] and iou(o[2], det[2]) >= iou_threshold for o in others)
+
+    matched = sum(found(d, candidate) for d in confident_ref)
+    extra = sum(not found(d, reference) for d in confident_cand)
+    return matched, len(confident_ref), extra

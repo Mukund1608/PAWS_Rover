@@ -24,7 +24,7 @@ import numpy as np
 from PIL import Image
 
 import detector_backends as db
-from paws_nav.detection_geometry import iou
+from paws_nav.detection_geometry import agreement
 
 NAV_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_MODEL = os.path.join(os.path.dirname(NAV_DIR), "paws-dashboard", "yolov8n.pt")
@@ -86,7 +86,7 @@ def main():
 
     print("\n== Hailo AI HAT ==")
     try:
-        hailo = db.YOLO(args.model_path, backend="hailo", hef=args.hef)
+        hailo = db.YOLO(args.model_path, backend="hailo", hef=args.hef, validate=False)  # this script is the detailed check
         hailo_dets = detections(hailo, frame, args.conf)
     except Exception as e:
         print(f"  FAILED to run on the HAT: {e}")
@@ -104,10 +104,8 @@ def main():
     for label, conf, _ in hailo_dets:
         print(f"  {label:<14}{conf:.2f}")
 
-    confident = [d for d in cpu_dets if d[1] >= 0.5]
-    matched = sum(any(h[0] == c[0] and iou(h[2], c[2]) >= 0.5 for h in hailo_dets) for c in confident)
-    extra = sum(not any(h[0] == c[0] and iou(h[2], c[2]) >= 0.5 for c in cpu_dets) for h in hailo_dets if h[1] >= 0.5)
-    print(f"\nAgreement: the HAT found {matched} of the CPU's {len(confident)} confident detections "
+    matched, total, extra = agreement(cpu_dets, hailo_dets)
+    print(f"\nAgreement: the HAT found {matched} of the CPU's {total} confident detections "
           f"(same class, boxes overlapping) and {extra} confident detection(s) the CPU did not.")
     print("(The HAT runs a different, larger model than yolov8n.pt, so a few differences are normal.)")
 
@@ -115,10 +113,10 @@ def main():
     cpu_fps, hailo_fps = timeit(cpu, frame, args.conf, args.runs), timeit(hailo, frame, args.conf, args.runs)
     print(f"  CPU:  {cpu_fps:6.1f} FPS\n  HAT:  {hailo_fps:6.1f} FPS   ({hailo_fps / cpu_fps:.1f}x)")
 
-    ok = bool(confident) and matched >= 0.8 * len(confident) and hailo_dets
+    ok = total > 0 and matched >= 0.8 * total and extra <= 3 and bool(hailo_dets)
     if ok:
-        print("\nRESULT: PASS. To use the HAT in this shell:\n    export PAWS_BACKEND=auto\n"
-              "Then run the demos as usual; the first line should say 'Hailo AI HAT backend'.")
+        print("\nRESULT: PASS. Nothing to switch on: the demos use the HAT by default (PAWS_BACKEND=auto) and "
+              "run this same check at startup. Their first lines should say 'Hailo AI HAT backend ... self-check passed'.")
         return 0
     print("\nRESULT: FAIL. The HAT's detections don't match the CPU's well enough. Stay on the CPU (the default) "
           "and send this output to whoever maintains the code.")

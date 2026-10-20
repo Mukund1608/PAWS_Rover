@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from paws_nav.detection_geometry import iou, letterbox_params, nms_output_to_boxes
+from paws_nav.detection_geometry import agreement, iou, letterbox_params, nms_output_to_boxes
 
 
 def empty_output(n_classes=80):
@@ -69,3 +69,33 @@ def test_iou():
     assert iou((0, 0, 10, 10), (0, 0, 10, 10)) == pytest.approx(1.0)
     assert iou((0, 0, 10, 10), (20, 20, 30, 30)) == 0.0
     assert iou((0, 0, 10, 10), (5, 0, 15, 10)) == pytest.approx(1 / 3)
+
+
+REF = [("person", 0.9, (0, 0, 100, 200)), ("person", 0.8, (300, 0, 400, 200)), ("bus", 0.7, (0, 100, 500, 400)),
+       ("dog", 0.3, (10, 10, 20, 20))]
+
+
+def test_agreement_when_the_candidate_matches_everything():
+    cand = [("person", 0.85, (5, 0, 105, 200)), ("person", 0.9, (300, 5, 400, 205)), ("bus", 0.9, (0, 100, 500, 400))]
+    assert agreement(REF, cand) == (3, 3, 0)          # the low-confidence dog is not part of the comparison
+
+
+def test_agreement_counts_misses_and_extras():
+    cand = [("person", 0.85, (5, 0, 105, 200)), ("chair", 0.9, (200, 200, 260, 300))]
+    assert agreement(REF, cand) == (1, 3, 1)
+
+
+def test_agreement_requires_the_same_label():
+    cand = [("chair", 0.9, (0, 0, 100, 200)), ("chair", 0.9, (300, 0, 400, 200)), ("chair", 0.9, (0, 100, 500, 400))]
+    matched, total, extra = agreement(REF, cand)
+    assert matched == 0 and total == 3 and extra == 3
+
+
+def test_agreement_catches_transposed_boxes():
+    transposed = [(l, c, (y1, x1, y2, x2)) for l, c, (x1, y1, x2, y2) in REF]      # x and y swapped
+    matched, total, _ = agreement(REF, transposed)
+    assert matched < total
+
+
+def test_agreement_with_nothing_to_compare():
+    assert agreement([], [("person", 0.9, (0, 0, 1, 1))]) == (0, 0, 1)
