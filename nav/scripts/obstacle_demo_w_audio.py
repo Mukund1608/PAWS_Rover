@@ -420,7 +420,7 @@ def main():
                         cat_emotion = True # True if a nonnegative emotion is sensed
                 if dog_prob<=0.5:
                     dog_preesent = False
-                    cat_emotion = False
+                    dog_emotion = False
                 if cat_prob<=0.5:
                     cat_present = False
                     cat_emotion = False
