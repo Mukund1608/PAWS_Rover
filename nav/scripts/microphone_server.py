@@ -1,0 +1,71 @@
+"""Continuous mono microphone server; owns no camera or motor serial port."""
+import threading,time,subprocess,re,struct,json
+from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
+def audio_device():
+    result=subprocess.run(["arecord","-l"],capture_output=True,text=True,timeout=3)
+    match=re.search(r"card (\d+):.*?device (\d+):",result.stdout)
+    return ("hw:"+match[1]+","+match[2]) if match else None
+from collections import deque
+class Microphone:
+    def __init__(self):
+        self.condition=threading.Condition()
+        self.chunks=deque(maxlen=200)
+        self.sequence=0
+        self.when=0
+        self.device=None
+        self.error=None
+        threading.Thread(target=self.run,daemon=True).start()
+    def run(self):
+        while True:
+            proc=None
+            try:
+                self.device=audio_device()
+                if not self.device:raise RuntimeError("No microphone capture device")
+                proc=subprocess.Popen(["arecord","-q","-D",self.device,"-t","raw","-f","S32_LE","-r","48000","-c","2"],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+                while True:
+                    chunk=proc.stdout.read(3840)
+                    if not chunk:raise RuntimeError("Microphone capture ended")
+                    samples=struct.unpack("<%di" % (len(chunk)//4),chunk)
+                    chunk=struct.pack("<%di" % (len(samples)//2),*samples[::2])
+                    with self.condition:
+                        self.sequence+=1
+                        self.chunks.append((self.sequence,chunk))
+                        self.when=time.monotonic()
+                        self.error=None
+                        self.condition.notify_all()
+            except Exception as e:
+                self.error=str(e)
+                print("Microphone:",e,flush=True)
+            finally:
+                if proc:
+                    proc.terminate()
+                    try:proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                    proc.stdout.close()
+            time.sleep(2)
+    def live(self):
+        return time.monotonic()-self.when<2
+microphone=Microphone()
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path in ('/', '/status'):
+            data=json.dumps(dict(audio_capturing=microphone.live(),audio_channels=1,audio_sample_rate=48000,audio_format='S32_LE',audio_chunks=microphone.sequence,audio_error=microphone.error)).encode()
+            self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
+        elif self.path=='/audio':
+            if not microphone.live():self.send_error(503,'Microphone unavailable');return
+            self.send_response(200);self.send_header('Content-Type','application/octet-stream');self.send_header('Cache-Control','no-store');self.end_headers()
+            cursor=microphone.sequence;self.connection.settimeout(5)
+            try:
+                while True:
+                    with microphone.condition:
+                        if not microphone.condition.wait_for(lambda:microphone.sequence>cursor,timeout=3):return
+                        chunks=[(seq,data) for seq,data in microphone.chunks if seq>cursor]
+                    for seq,data in chunks:self.wfile.write(data);cursor=seq
+                    self.wfile.flush()
+            except (BrokenPipeError,ConnectionResetError,TimeoutError):pass
+        else:self.send_error(404)
+    def log_message(self,*args):pass
+if __name__=='__main__':ThreadingHTTPServer(('0.0.0.0',8080),Handler).serve_forever()

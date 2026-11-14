@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>PAWS Rover Dashboard</title>
+
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+
+<body>
+    <header class="topbar">
+        <div>
+            <h1>🐾 PAWS ROVER DASHBOARD</h1>
+            <p>
+                Autonomous Pet Assist, Welfare & Search Rover
+            </p>
+        </div>
+
+        <div class="connection-status">
+            <span class="status-dot"></span>
+            <span id="connection-text">Connecting...</span>
+        </div>
+    </header>
+
+    <main class="dashboard">
+        <section class="metric-grid">
+            <article class="card metric-card">
+                <span class="metric-icon">🔋</span>
+
+                <div>
+                    <p class="label">BATTERY</p>
+                    <h2 id="battery-value">82%</h2>
+                    <p class="small-text">
+                        Laptop simulation
+                    </p>
+                </div>
+            </article>
+
+            <article class="card metric-card">
+                <span class="metric-icon">⏱️</span>
+
+                <div>
+                    <p class="label">SPEED</p>
+                    <h2 id="speed-value">0.00 m/s</h2>
+                    <p class="small-text">
+                        Max: 2.50 m/s
+                    </p>
+                </div>
+            </article>
+
+            <article class="card metric-card">
+                <span class="metric-icon">📶</span>
+
+                <div>
+                    <p class="label">SIGNAL</p>
+                    <h2 id="signal-value">--%</h2>
+                    <p class="small-text">
+                        Simulated
+                    </p>
+                </div>
+            </article>
+
+            <article class="card metric-card">
+                <span class="metric-icon">🌡️</span>
+
+                <div>
+                    <p class="label">TEMPERATURE</p>
+                    <h2 id="temperature-value">-- °C</h2>
+                    <p class="small-text">
+                        Thermal simulation
+                    </p>
+                </div>
+            </article>
+
+            <article class="card metric-card">
+                <span class="metric-icon">📍</span>
+
+                <div>
+                    <p class="label">GPS</p>
+                    <h2>
+                        <span id="satellite-value">0</span>
+                        Satellites
+                    </h2>
+
+                    <p class="small-text">
+                        HDOP:
+                        <span id="hdop-value">--</span>
+                    </p>
+                </div>
+            </article>
+
+            <article class="card metric-card">
+                <span class="metric-icon">📏</span>
+
+                <div>
+                    <p class="label">DISTANCE TO PET</p>
+                    <h2 id="distance-value">-- m</h2>
+                    <p class="small-text">
+                        Once target acquired
+                    </p>
+                </div>
+            </article>
+        </section>
+
+        <section class="main-grid">
+            <article class="card camera-card">
+                <div class="card-header">
+                    <h3>CAMERA FEED — YOLOv8</h3>
+                    <span class="live-badge">● LIVE</span>
+                </div>
+
+                <div class="camera-wrapper">
+                    <img id="camera-feed" alt="Rover onboard camera feed (from the PAWS sim)">
+                </div>
+
+                <div class="camera-details">
+                    <span>
+                        Detected:
+                        <strong id="animal-name">
+                            None
+                        </strong>
+                    </span>
+
+                    <span>
+                        Confidence:
+                        <strong id="confidence-value">
+                            0%
+                        </strong>
+                    </span>
+
+                    <span>
+                        Inference:
+                        <strong id="inference-value">
+                            -- ms
+                        </strong>
+                    </span>
+                </div>
+            </article>
+
+            <article class="card ai-card">
+                <div class="card-header">
+                    <h3>AI DECISION ENGINE</h3>
+                </div>
+
+                <div class="ai-row">
+                    <span>YOLO Vision</span>
+                    <strong id="vision-status">
+                        No animal
+                    </strong>
+                </div>
+
+                <div class="ai-row">
+                    <span>Thermal Sensor</span>
+                    <strong id="thermal-status">
+                        Simulated
+                    </strong>
+                </div>
+
+                <div class="ai-row">
+                    <span>Audio Sensor</span>
+                    <strong>Simulated</strong>
+                </div>
+
+                <div class="fusion-box">
+                    <span>Fusion Confidence</span>
+                    <strong id="fusion-confidence">
+                        0%
+                    </strong>
+                </div>
+
+                <div class="state-box">
+                    <span>Current State</span>
+                    <strong id="mission-state">
+                        SEARCHING
+                    </strong>
+                </div>
+            </article>
+
+            <article class="card mission-card">
+                <div class="card-header">
+                    <h3>MISSION STATE</h3>
+                </div>
+
+                <div class="state-list">
+                    <div class="state-step active" data-state="SEARCHING">
+                        🔎 SEARCHING
+                    </div>
+
+                    <div class="state-step" data-state="APPROACHING">
+                        🐾 APPROACHING
+                    </div>
+
+                    <div class="state-step" data-state="DELIVERING">
+                        💧 DELIVERING WATER
+                    </div>
+
+                    <div class="state-step" data-state="RETURNING">
+                        🏠 RETURNING HOME
+                    </div>
+                </div>
+            </article>
+
+            <article class="card map-card">
+                <div class="card-header">
+                    <h3>ROVER LOCATION — GPS</h3>
+                </div>
+
+                <div id="rover-map"></div>
+
+                <div class="coordinates">
+                    <span>
+                        Lat:
+                        <strong id="latitude-value">
+                            --
+                        </strong>
+                    </span>
+
+                    <span>
+                        Lon:
+                        <strong id="longitude-value">
+                            --
+                        </strong>
+                    </span>
+                </div>
+            </article>
+        </section>
+
+        <section class="lower-grid">
+            <article class="card">
+                <div class="card-header">
+                    <h3>DISTRESS SCORE</h3>
+                </div>
+
+                <div class="distress-number">
+                    <span id="distress-score">0</span>
+                    <small>/ 10</small>
+                </div>
+
+                <p id="distress-label">
+                    Low distress level
+                </p>
+
+                <div class="progress-track">
+                    <div id="distress-progress" class="progress-bar"></div>
+                </div>
+            </article>
+
+            <article class="card">
+                <div class="card-header">
+                    <h3>SENSOR READINGS</h3>
+                </div>
+
+                <div class="sensor-grid">
+                    <div>
+                        <span>Ultrasonic</span>
+                        <strong id="ultrasonic-value">
+                            -- m
+                        </strong>
+                    </div>
+
+                    <div>
+                        <span>Thermal</span>
+                        <strong id="sensor-temperature">
+                            -- °C
+                        </strong>
+                    </div>
+
+                    <div>
+                        <span>Ambient Light</span>
+                        <strong id="ambient-value">
+                            -- lux
+                        </strong>
+                    </div>
+
+                    <div>
+                        <span>Water</span>
+                        <strong id="water-value">
+                            -- mL
+                        </strong>
+                    </div>
+                </div>
+            </article>
+
+            <article class="card">
+                <div class="card-header">
+                    <h3>MISSION EVENTS</h3>
+                </div>
+
+                <ul id="mission-events" class="event-list">
+                    <li>Dashboard initialized</li>
+                    <li>Waiting for animal detection</li>
+                </ul>
+            </article>
+
+            <article class="card controls-card">
+                <div class="card-header">
+                    <h3>MANUAL OVERRIDE</h3>
+                </div>
+
+                <div class="controls">
+                    <button class="direction up" data-command="FORWARD">
+                        ↑
+                    </button>
+
+                    <button class="direction left" data-command="LEFT">
+                        ←
+                    </button>
+
+                    <button class="stop-button" data-command="STOP">
+                        STOP
+                    </button>
+
+                    <button class="direction right" data-command="RIGHT">
+                        →
+                    </button>
+
+                    <button class="direction down" data-command="BACKWARD">
+                        ↓
+                    </button>
+                </div>
+
+                <div class="special-controls">
+                    <button data-command="RETURN_HOME">
+                        Return Home
+                    </button>
+
+                    <button class="emergency-button" data-command="EMERGENCY_STOP">
+                        Emergency Stop
+                    </button>
+                </div>
+
+                <p id="command-status" class="small-text">
+                    Laptop demonstration only
+                </p>
+            </article>
+        </section>
+    </main>
+
+    <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+    <script src="{{ url_for('static', filename='script.js') }}"></script>
+</body>
+
+</html>
