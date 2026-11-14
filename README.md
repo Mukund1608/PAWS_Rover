@@ -17,6 +17,8 @@ pump code together. It is a source snapshot, not a fresh read of the live Pi.
 
 ## Start here
 
+- [Complete rover wiring](docs/WIRING_COMPLETE.md) for the Pi 5 and classic 30-pin ESP32.
+
 - The live dashboard is **paws-dashboard/auto-dashboard.html**, served by
   **nav/scripts/rover_dashboard.py**. Run it without hardware flags for simulation:
   `python nav/scripts/rover_dashboard.py --host 127.0.0.1 --port 8082`.
