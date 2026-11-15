@@ -44,7 +44,7 @@ sys.path.insert(0, NAV_DIR)
 # (native BLAS/OpenMP conflict); the Pi has no such problem and needs all
 # four cores. Override with PAWS_TORCH_THREADS.
 torch.set_num_threads(int(os.environ.get("PAWS_TORCH_THREADS", 1)))
-from ultralytics import YOLO  # noqa: E402
+from detector_backends import YOLO  # noqa: E402  (drop-in for ultralytics' YOLO; the Hailo AI HAT when PAWS_BACKEND asks for it)
 
 from paws_nav.obstacle_avoidance import (  # noqa: E402
     AvoidanceCommand,

@@ -65,7 +65,7 @@ import torch
 from PIL import Image
 
 torch.set_num_threads(1)  # required on this machine (native BLAS/OpenMP thread-pool conflict, see feasibility testing)
-from ultralytics import YOLO  # noqa: E402
+from detector_backends import YOLO  # noqa: E402  (drop-in for ultralytics' YOLO; the Hailo AI HAT when PAWS_BACKEND asks for it)
 
 NAV_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_MODEL_PATH = os.path.join(os.path.dirname(NAV_DIR), "paws-dashboard", "yolov8n.pt")
