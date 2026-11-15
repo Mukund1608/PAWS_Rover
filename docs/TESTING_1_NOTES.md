@@ -19,6 +19,8 @@ Only one file of his was touched: `obstacle_demo.py` and `detection_worker.py`
 now import `YOLO` from `detector_backends` (it falls back to the CPU model when
 there is no HAT, so behaviour on a laptop is unchanged).
 
+**Start here on the rover: [first-step-after-merge.md](first-step-after-merge.md).**
+
 ## Not done yet (known gaps)
 
 - **Nothing here has been run on the rover yet.** The scripts now respect the
