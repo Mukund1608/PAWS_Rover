@@ -29,9 +29,15 @@ Usage:
 """
 
 import argparse
+import sys
 import time
+from pathlib import Path
 
-COMMAND_HZ = 5.0  # resend rate; must stay well under the ESP32's 1 s failsafe
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `paws_nav` resolves when run from scripts/
+
+from paws_nav import rover_limits
+
+COMMAND_HZ = 5.0  # resend rate; must stay well under the ESP32's 500 ms failsafe
 
 
 def build_plan(strips, strip_s, turn_s, spacing_s, throttle, steer_deg, first_turn="left"):
@@ -54,14 +60,24 @@ def build_plan(strips, strip_s, turn_s, spacing_s, throttle, steer_deg, first_tu
 
 
 def drive_for(send, throttle, steering_deg, duration_s):
-    """Resend one command at COMMAND_HZ for duration_s of real time."""
+    """Resend one command at COMMAND_HZ for duration_s of real time.
+
+    `send` may return the (throttle, steering) the rover actually applied (motor_driver does). If forward
+    throttle keeps coming back zeroed, the firmware's sonar interlock is refusing it: stop with a clear error
+    instead of carrying on with a rover that is not moving.
+    """
     period_s = 1.0 / COMMAND_HZ
     end = time.monotonic() + duration_s
+    refused = 0
     while True:
         remaining = end - time.monotonic()
         if remaining <= 0:
             return
-        send(throttle, steering_deg)
+        applied = send(throttle, steering_deg)
+        if applied is not None:
+            refused = refused + 1 if rover_limits.firmware_refused(throttle, applied[0]) else 0
+            if refused >= rover_limits.REFUSED_LIMIT:
+                raise RuntimeError(rover_limits.REFUSED_MESSAGE)
         time.sleep(min(period_s, remaining))
 
 
@@ -71,7 +87,7 @@ def parse_args():
     p.add_argument("--strip-s", type=float, default=3.0, help="seconds per straight strip")
     p.add_argument("--turn-s", type=float, default=1.5, help="seconds at full lock for each 90 deg quarter-turn (UNTUNED guess)")
     p.add_argument("--spacing-s", type=float, default=0.0, help="extra straight seconds in the middle of each U-turn to widen the gap between strips")
-    p.add_argument("--throttle", type=float, default=0.3)
+    p.add_argument("--throttle", type=float, default=rover_limits.MAX_THROTTLE, help="the rover caps throttle at 0.2")
     p.add_argument("--steer", type=float, default=30.0, help="steering magnitude in degrees for turns (30 = full lock)")
     p.add_argument("--first-turn", choices=("left", "right"), default="left")
     p.add_argument("--dry-run", action="store_true", help="print the plan and total time; never touch the ESP32")
@@ -80,6 +96,9 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if args.throttle > rover_limits.MAX_THROTTLE:
+        print(f"Throttle {args.throttle} is above the rover's cap; using {rover_limits.MAX_THROTTLE}.")
+        args.throttle = rover_limits.MAX_THROTTLE
     plan = build_plan(args.strips, args.strip_s, args.turn_s, args.spacing_s, args.throttle, args.steer, args.first_turn)
     total = sum(step[3] for step in plan)
 
@@ -102,6 +121,8 @@ def main():
         print("Circuit complete.")
     except KeyboardInterrupt:
         print("\nInterrupted.")
+    except RuntimeError as e:
+        print(f"\nStopping: {e}")
     finally:
         motor_driver.stop()
         print("Stopped.")

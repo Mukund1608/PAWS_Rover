@@ -3,7 +3,7 @@
 One script that drives the snake-shaped lawnmower pattern **and** watches
 the camera for obstacles and pets while it does. It's the combination of
 `lawnmower_circuit.py` (the movement) and `obstacle_demo.py` (the detection).
-Ultrasonic is not part of it.
+The front sonar is used only as one more reason to wait (see "Rover limits" below).
 
 ## What it does, exactly
 
@@ -46,8 +46,8 @@ the last moment, it stops earlier than `obstacle_demo.py` would.
   people, potted plants, backpacks, suitcases, bicycles, vehicles and a few
   more (`--obstacle-classes`). It is **blind to walls, cardboard boxes,
   cones, trees, rocks, tall grass** and anything else, and the rover will
-  drive into them. There is no ultrasonic in this script. Use furniture and
-  people as the obstacles.
+  drive into them. The front sonar only sees straight ahead, low down. Use
+  furniture and people as the obstacles.
 - **It only looks straight ahead.** During a U-turn the rover curves, and the
   camera doesn't see the side the arc is heading into. An obstacle off to
   that side can be missed until the rover has already turned toward it.
@@ -83,8 +83,8 @@ the last moment, it stops earlier than `obstacle_demo.py` would.
 - Clear area, a hand on the power switch, and nothing fragile or alive in the
   path. Ctrl+C stops it immediately. It counts down 3 s before moving and
   stops itself after `--max-seconds` (default 300).
-- There is **no ultrasonic protection** in this script, and nothing else is
-  watching for walls or boxes. Don't count on anything but the camera.
+- The front sonar (4 in off the floor) is the only thing that can see a wall or
+  box, and only straight ahead. Don't count on anything else.
 
 ## Before you start
 
@@ -126,13 +126,30 @@ Then leave the chair there: after 15 s it gives up and ends the run.
 python scripts/lawnmower_with_detection.py --drive
 ```
 
+## Rover limits (from the ESP32 firmware, see `esp32_firmware/PROTOCOL.md`)
+
+- **Throttle is capped at 0.20** on both the Pi and the ESP32. Asking for more
+  prints a notice and uses 0.2. The default timings were guessed at 0.3, so the
+  strips are shorter and the quarter-turns rotate less than planned: re-tune
+  `--strip-s` and `--turn-s` at 0.2.
+- **Forward motion needs a fresh sonar echo at least 40 cm away.** Otherwise the
+  firmware zeroes the command with no error. With `--drive` this script:
+  - waits up to 3 s for a sonar reading at startup and **will not start** without one;
+  - pauses (like any obstacle) when sonar is missing or sees something within
+    50 cm, and resumes when it clears, giving up after `--max-wait-s`;
+  - treats a forward command that comes back zeroed as blocked too, so the
+    plan's clock never runs on a rover that is not moving.
+- A dry run does not touch the ESP32 or the sonar.
+- `paws-rover.service` (the dashboard) owns the camera and the serial port: stop
+  it first with `sudo systemctl stop paws-rover.service`.
+
 ## Useful flags
 
 | Flag | Default | What it does |
 |------|---------|--------------|
 | `--drive` | off | actually send motor commands |
 | `--strips`, `--strip-s`, `--turn-s`, `--spacing-s` | 4, 3.0, 1.5, 0.0 | the snake's shape and timing (untuned) |
-| `--throttle`, `--steer`, `--first-turn` | 0.3, 30, left | speed, turn lock, which way the first U-turn goes |
+| `--throttle`, `--steer`, `--first-turn` | 0.2, 30, left | speed (the rover caps it at 0.2), turn lock, which way the first U-turn goes |
 | `--near-start`, `--near-stop` | 0.62, 0.85 | closeness where an obstacle makes it pause (tune these) |
 | `--pet-stop-closeness` | 0.75 | closeness where a pet ends the run |
 | `--max-wait-s` | 15 | how long to wait for a blocked path before giving up |

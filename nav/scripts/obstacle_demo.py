@@ -46,6 +46,7 @@ sys.path.insert(0, NAV_DIR)
 torch.set_num_threads(int(os.environ.get("PAWS_TORCH_THREADS", 1)))
 from detector_backends import YOLO  # noqa: E402  (drop-in for ultralytics' YOLO; the Hailo AI HAT when PAWS_BACKEND asks for it)
 
+from paws_nav import rover_limits  # noqa: E402
 from paws_nav.obstacle_avoidance import (  # noqa: E402
     AvoidanceCommand,
     AvoidanceParams,
@@ -296,7 +297,7 @@ def parse_args():
     p.add_argument("--near-start", type=float, default=0.62, help="closeness (0-1) where obstacles start to matter")
     p.add_argument("--near-stop", type=float, default=0.85, help="closeness where an obstacle in the path forces a stop")
     p.add_argument("--pet-stop-closeness", type=float, default=0.75, help="closeness where a pet makes the rover stop")
-    p.add_argument("--throttle", type=float, default=0.25, help="cruise throttle (0-1)")
+    p.add_argument("--throttle", type=float, default=0.2, help="cruise throttle; the rover caps it at 0.2")
     p.add_argument("--max-seconds", type=float, default=120.0, help="stop automatically after this long")
     p.add_argument("--stream-port", type=int, default=8081, help="live view port (0 disables)")
     p.add_argument("--verbose", action="store_true", help="print a status line every frame")
@@ -320,6 +321,9 @@ def run_single_image(args, model, params, obstacle_classes):
 
 def main():
     args = parse_args()
+    if args.throttle > rover_limits.MAX_THROTTLE:
+        print(f"Throttle {args.throttle} is above the rover's cap; using {rover_limits.MAX_THROTTLE}.")
+        args.throttle = rover_limits.MAX_THROTTLE
     obstacle_classes = {c.strip() for c in args.obstacle_classes.split(",") if c.strip()}
     params = AvoidanceParams(
         hfov_deg=args.hfov, near_start=args.near_start, near_stop=args.near_stop, cruise_throttle=args.throttle

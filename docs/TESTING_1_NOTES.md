@@ -21,11 +21,17 @@ there is no HAT, so behaviour on a laptop is unchanged).
 
 ## Not done yet (known gaps)
 
-- **The added scripts are not adapted to the rover's safety limits yet.**
-  Throttle is capped at 0.20 on both the Pi and the ESP32 (the lawnmower scripts
-  ask for 0.25 to 0.3 and get clamped), and forward motion needs a fresh sonar
-  reading of at least 40 cm. `lawnmower_with_detection.py` has not been run
-  against this firmware.
+- **Nothing here has been run on the rover yet.** The scripts now respect the
+  firmware's limits (`nav/paws_nav/rover_limits.py`: throttle capped at 0.20,
+  forward motion needs a fresh sonar echo of at least 40 cm), and were checked
+  only against a fake rover. `box_test.py`, `lawnmower_circuit.py`,
+  `lawnmower_with_detection.py` and `obstacle_demo.py` default to 0.2, and stop
+  with a clear message if the firmware keeps zeroing forward throttle.
+  `lawnmower_with_detection.py --drive` also needs a working sonar to start and
+  pauses on a missing or close sonar reading.
+- **The timings were guessed at 0.3 throttle.** At 0.2 the strips are shorter
+  and the quarter-turns rotate less. Re-tune `--strip-s` / `--turn-s`
+  (and the constants in `box_test.py`).
 - **One process owns the camera and the ESP32 port.** Stop
   `paws-rover.service` before running any of the scripts above.
 - **Dashboard vs. script**: which one is the main way to run the rover is still

@@ -2,8 +2,9 @@
 
 One process owns the camera, runs the COCO YOLO model every frame (the same
 detection and decision code as obstacle_demo.py), and plays the open-loop
-lawnmower plan from lawnmower_circuit.py at the same time. Ultrasonic is
-deliberately not part of this script.
+lawnmower plan from lawnmower_circuit.py at the same time. The front sonar
+is read too, but only as one more reason to wait (below); the ESP32 firmware
+enforces its own 40 cm limit regardless.
 
 What it does with the detections:
   - Path clear: the plan keeps running.
@@ -12,6 +13,11 @@ What it does with the detections:
     plan carries on from exactly where it stopped. It does not swerve,
     because the plan is open-loop (timed commands, no position feedback)
     and a detour would leave the rest of the pattern in the wrong place.
+  - Sonar: with --drive, a missing sonar echo or something within 50 cm ahead
+    also pauses the rover the same way. The firmware zeroes forward throttle
+    below 40 cm or with no fresh echo, so the script waits instead of letting
+    the plan's clock run on a rover that is not moving. It will not start
+    without a working sonar.
   - Blocked for longer than --max-wait-s (an obstacle that never moves, such
     as a chair): it gives up, stops, and ends the run.
   - A pet gets close: it stops and ends the run ("pet found").
@@ -26,7 +32,8 @@ interface (or anything else holding the camera) first.
 Blind spots, read before driving: the camera model only knows COCO
 classes, so it will NOT see walls, boxes, cones, trees or rocks, and the
 rover will drive into them. The plan is open-loop, so its path drifts, and
-every timing is an untuned guess (see lawnmower_circuit.py). Use furniture
+every timing is an untuned guess (see lawnmower_circuit.py), and
+the rover caps throttle at 0.2 (the timings were guessed at 0.3). Use furniture
 and people as the obstacles, a clear area, and a hand on the power switch.
 
 Usage:
@@ -43,12 +50,23 @@ import numpy as np
 
 import lawnmower_circuit
 import obstacle_demo as od
+from paws_nav import rover_limits
 from paws_nav.obstacle_avoidance import AvoidanceCommand, AvoidanceParams, ObstacleAvoider
 
 MAX_DT_S = 0.3  # a stall must not advance the plan's clock faster than the motors really ran
 
 od.STATE_COLOURS.setdefault("RUNNING", (60, 220, 90))
 od.STATE_COLOURS.setdefault("PAUSED", (255, 70, 70))
+
+
+def wait_for_sonar(link, timeout_s):
+    """The first fresh sonar reading, or None if none arrives within timeout_s."""
+    end = time.monotonic() + timeout_s
+    while True:
+        cm = link.latest_sonar()
+        if cm is not None or time.monotonic() >= end:
+            return cm
+        time.sleep(0.1)
 
 
 class PlanRunner:
@@ -89,7 +107,7 @@ def parse_args():
     g.add_argument("--strip-s", type=float, default=3.0)
     g.add_argument("--turn-s", type=float, default=1.5, help="UNTUNED guess: seconds at full lock per 90 degrees")
     g.add_argument("--spacing-s", type=float, default=0.0)
-    g.add_argument("--throttle", type=float, default=0.3)
+    g.add_argument("--throttle", type=float, default=rover_limits.MAX_THROTTLE, help="the rover caps throttle at 0.2")
     g.add_argument("--steer", type=float, default=30.0)
     g.add_argument("--first-turn", choices=("left", "right"), default="left")
     d = p.add_argument_group("detection (same meaning as obstacle_demo.py)")
@@ -117,6 +135,9 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if args.throttle > rover_limits.MAX_THROTTLE:
+        print(f"Throttle {args.throttle} is above the rover's cap; using {rover_limits.MAX_THROTTLE}.")
+        args.throttle = rover_limits.MAX_THROTTLE
     plan = lawnmower_circuit.build_plan(
         args.strips, args.strip_s, args.turn_s, args.spacing_s, args.throttle, args.steer, args.first_turn
     )
@@ -133,15 +154,34 @@ def main():
     print(f"Loaded YOLO model from {args.model_path} (torch threads: {od.torch.get_num_threads()})")
 
     motor_driver = None
+    link = None
     if args.drive:
         import motor_driver as motor_driver_module
 
-        motor_driver_module.esp32_link.get_link()  # fail fast, with a clear message, if the ESP32 isn't reachable
+        link = motor_driver_module.esp32_link.get_link()  # fail fast, with a clear message, if the ESP32 isn't reachable
+        sonar_cm = wait_for_sonar(link, 3.0)
+        problem = rover_limits.forward_blocked_by_sonar(sonar_cm)
+        if problem:
+            sys.exit(f"Not starting: {problem}. The firmware will not drive forward in this state "
+                     "(check `python scripts/esp32_link.py`).")
+        print(f"Front sonar: {sonar_cm:.0f} cm clear.")
         motor_driver = motor_driver_module
 
     def send(throttle, steering_deg):
+        """Send one command; returns the (throttle, steering) the rover applied."""
         if motor_driver:
-            motor_driver.send_motor_command(throttle, steering_deg, verbose=False)
+            return motor_driver.send_motor_command(throttle, steering_deg, verbose=False)
+        return throttle, steering_deg
+
+    def pause(reason, now, progress):
+        nonlocal blocked_since, moving_last, outcome
+        blocked_since = blocked_since if blocked_since is not None else now
+        waited = now - blocked_since
+        send(0.0, 0.0)
+        moving_last = False
+        if waited > args.max_wait_s:
+            outcome = f"Blocked for more than {args.max_wait_s:.0f} s ({reason}) after {progress}"
+        return AvoidanceCommand(0.0, 0.0, "PAUSED", f"{reason} (waited {waited:.0f}s; {progress})")
 
     stream = None
     if args.stream_port:
@@ -200,19 +240,18 @@ def main():
                 display = AvoidanceCommand(0.0, 0.0, "PET FOUND", f"{verdict.reason}; run ended ({progress})")
                 outcome = f"Pet found ({verdict.reason}) after {progress}"
             elif verdict.state in ("AVOIDING", "STOP"):
-                blocked_since = blocked_since if blocked_since is not None else now
-                waited = now - blocked_since
-                send(0.0, 0.0)
-                moving_last = False
-                display = AvoidanceCommand(0.0, 0.0, "PAUSED", f"{verdict.reason} (waited {waited:.0f}s; {progress})")
-                if waited > args.max_wait_s:
-                    outcome = f"Blocked for more than {args.max_wait_s:.0f} s ({verdict.reason}) after {progress}"
+                display = pause(verdict.reason, now, progress)
+            elif link and (sonar_problem := rover_limits.forward_blocked_by_sonar(link.latest_sonar(), rover_limits.SONAR_PAUSE_CM)):
+                display = pause(sonar_problem, now, progress)
             else:
-                blocked_since = None
                 name, throttle, steering = runner.current()
-                send(throttle, steering)
-                moving_last = True
-                display = AvoidanceCommand(throttle, steering, "RUNNING", f"{name}, {runner.remaining_s:.1f} s left ({progress})")
+                applied_throttle, _ = send(throttle, steering)
+                if rover_limits.firmware_refused(throttle, applied_throttle):
+                    display = pause("the ESP32 refused forward motion (sonar)", now, progress)
+                else:
+                    blocked_since = None
+                    moving_last = True
+                    display = AvoidanceCommand(throttle, steering, "RUNNING", f"{name}, {runner.remaining_s:.1f} s left ({progress})")
 
             fps_frames += 1
             t = time.time()

@@ -26,13 +26,18 @@ Usage:
     python scripts/box_test.py
 """
 
+import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `paws_nav` resolves when run from scripts/
 
 import motor_driver
+from paws_nav import rover_limits
 
-STRAIGHT_THROTTLE = 0.3
+STRAIGHT_THROTTLE = rover_limits.MAX_THROTTLE  # the firmware caps throttle at 0.2; the 2 s / 1.5 s timings below were tuned at 0.3, so re-tune
 STRAIGHT_DURATION_S = 2.0
-TURN_THROTTLE = 0.3
+TURN_THROTTLE = rover_limits.MAX_THROTTLE
 TURN_STEERING_DEG = 30.0  # full lock -- tightest curve this steering range allows; negative = left
 TURN_DURATION_S = 1.5  # UNTUNED GUESS -- adjust after watching the first run
 COMMAND_HZ = 5.0  # resend the same command at this rate -- must stay well under
@@ -42,8 +47,12 @@ COMMAND_HZ = 5.0  # resend the same command at this rate -- must stay well under
 def drive_for(throttle, steering_deg, duration_s):
     period_s = 1.0 / COMMAND_HZ
     elapsed_s = 0.0
+    refused = 0
     while elapsed_s < duration_s:
-        motor_driver.send_motor_command(throttle, steering_deg)
+        applied_throttle, _ = motor_driver.send_motor_command(throttle, steering_deg)
+        refused = refused + 1 if rover_limits.firmware_refused(throttle, applied_throttle) else 0
+        if refused >= rover_limits.REFUSED_LIMIT:
+            raise RuntimeError(rover_limits.REFUSED_MESSAGE)
         time.sleep(period_s)
         elapsed_s += period_s
 
@@ -58,6 +67,8 @@ def run():
             drive_for(TURN_THROTTLE, -TURN_STEERING_DEG, TURN_DURATION_S)
     except KeyboardInterrupt:
         print("\nInterrupted.")
+    except RuntimeError as e:
+        print(f"\nStopping: {e}")
     finally:
         motor_driver.stop()
         print("Stopped.")
