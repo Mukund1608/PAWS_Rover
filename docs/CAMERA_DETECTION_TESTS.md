@@ -213,7 +213,7 @@ python -u scripts/detection_worker.py --picamera 2>&1 | tee moving.log
 Terminal B:
 
 ```bash
-cd scripts && python box_test.py
+cd scripts/later_tests && python box_test.py
 ```
 
 When the box test finishes, Ctrl+C terminal A and run `summarize moving.log`.

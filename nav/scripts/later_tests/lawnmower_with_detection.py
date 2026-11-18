@@ -37,16 +37,20 @@ the rover caps throttle at 0.2 (the timings were guessed at 0.3). Use furniture
 and people as the obstacles, a clear area, and a hand on the power switch.
 
 Usage:
-    python scripts/lawnmower_with_detection.py                    # dry run, live view on :8081
-    python scripts/lawnmower_with_detection.py --strips 2 --drive # drive a short version
+    python scripts/later_tests/lawnmower_with_detection.py                    # dry run, live view on :8081
+    python scripts/later_tests/lawnmower_with_detection.py --strips 2 --drive # drive a short version
 """
 
 import argparse
 import socket
 import sys
 import time
+from pathlib import Path
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # nav/scripts: obstacle_demo, motor_driver, ...
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # nav: paws_nav
 
 import lawnmower_circuit
 import obstacle_demo as od

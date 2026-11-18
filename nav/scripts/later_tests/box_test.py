@@ -23,14 +23,15 @@ characterized yet. Expect to tune it by eye after watching the first
 run, not to get a perfect square on the first try.
 
 Usage:
-    python scripts/box_test.py
+    python scripts/later_tests/box_test.py
 """
 
 import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `paws_nav` resolves when run from scripts/
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # nav/scripts: motor_driver, obstacle_demo, ...
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # nav: paws_nav
 
 import motor_driver
 from paws_nav import rover_limits

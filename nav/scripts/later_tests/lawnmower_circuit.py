@@ -10,7 +10,7 @@ The gap between neighbouring strips is about 2 x (turning radius) plus
 whatever the optional straight adds (--spacing-s). Neither the radius nor
 the speed has been measured, so all timings are guesses to tune by eye:
 
-  1. python lawnmower_circuit.py --strips 2     # one U-turn only
+  1. python scripts/later_tests/lawnmower_circuit.py --strips 2     # one U-turn only
      Does the rover come out of it heading back parallel to where it
      started? Raise/lower --turn-s until it does (that's 90 deg per
      quarter-turn).
@@ -24,8 +24,8 @@ power; Ctrl+C stops it immediately and the ESP32 stops the motors
 anyway if commands stop for 1 s.
 
 Usage:
-    python lawnmower_circuit.py --dry-run          # print the plan only
-    python lawnmower_circuit.py                     # drive it
+    python scripts/later_tests/lawnmower_circuit.py --dry-run          # print the plan only
+    python scripts/later_tests/lawnmower_circuit.py                     # drive it
 """
 
 import argparse
@@ -33,7 +33,8 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # so `paws_nav` resolves when run from scripts/
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # nav/scripts: motor_driver, obstacle_demo, ...
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # nav: paws_nav
 
 from paws_nav import rover_limits
 

@@ -5,3 +5,6 @@ __pycache__/
 build*/
 *.tflite
 *.pt
+
+# live test results (node_kit.py writes these; send the JSON files to whoever needs them)
+nav/test_runs/

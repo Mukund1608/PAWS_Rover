@@ -1,5 +1,8 @@
 # Lawnmower circuit + camera detection (`lawnmower_with_detection.py`)
 
+> **Later test.** Run it only after nodes 1-3 in [../ROVER_TESTS.md](../ROVER_TESTS.md)
+> pass. The script lives in `nav/scripts/later_tests/`.
+
 One script that drives the snake-shaped lawnmower pattern **and** watches
 the camera for obstacles and pets while it does. It's the combination of
 `lawnmower_circuit.py` (the movement) and `obstacle_demo.py` (the detection).
@@ -98,7 +101,7 @@ the last moment, it stops earlier than `obstacle_demo.py` would.
 
 **1. Dry run: no motors, check the logic.**
 ```bash
-python scripts/lawnmower_with_detection.py
+python scripts/later_tests/lawnmower_with_detection.py
 ```
 Open `http://<pi-ip>:8081` on a laptop (`hostname -I` on the Pi gives the IP).
 The banner shows `RUNNING` with the current segment and progress, `PAUSED`
@@ -111,7 +114,7 @@ when something is in the way, and `PET FOUND` if a pet gets close. Check:
 
 **2. Short live run, nothing in the way.**
 ```bash
-python scripts/lawnmower_with_detection.py --strips 2 --drive
+python scripts/later_tests/lawnmower_with_detection.py --strips 2 --drive
 ```
 Confirms the snake runs with the camera on. If the U-turn doesn't come around
 cleanly, adjust `--turn-s` (the same flags as `lawnmower_circuit.py`).
@@ -123,7 +126,7 @@ Then leave the chair there: after 15 s it gives up and ends the run.
 
 **4. Full pattern.**
 ```bash
-python scripts/lawnmower_with_detection.py --drive
+python scripts/later_tests/lawnmower_with_detection.py --drive
 ```
 
 ## Rover limits (from the ESP32 firmware, see `esp32_firmware/PROTOCOL.md`)

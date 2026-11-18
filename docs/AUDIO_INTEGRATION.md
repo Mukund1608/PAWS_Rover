@@ -10,7 +10,7 @@ code is already on `hardware-deployment`; you build on it directly.
   that decides drive / swerve / stop, with a live view. **Dry run by default**
   (no motor commands unless you pass `--drive`). Run order and flags:
   `nav/OBSTACLE_DEMO.md`.
-- **`nav/scripts/lawnmower_with_detection.py`**: the same detection while the
+- **`nav/scripts/later_tests/lawnmower_with_detection.py`**: the same detection while the
   rover drives the lawnmower pattern. When something blocks the path it stops
   and pauses the plan, then resumes. Instructions:
   `nav/LAWNMOWER_WITH_DETECTION.md`.
