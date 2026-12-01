@@ -1,0 +1,2 @@
+scipy
+ai-edge-litert==2.3.0
