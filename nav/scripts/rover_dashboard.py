@@ -19,7 +19,7 @@ from battery_telemetry import BatteryTelemetry
 from sightings import Sightings
 
 from dashboard_tests import DashboardTests, MANUAL_THROTTLE_LIMIT, manual_throttle
-from paws_nav.ultrasonic import clear_camera_with_no_echo
+from paws_nav.ultrasonic import THRESHOLDS, clear_camera_with_no_echo, configure_thresholds
 
 MANUAL_REVERSE_LIMIT = 0.20
 
@@ -167,7 +167,8 @@ class Runtime(DashboardTests):
                         actual=self.io.send(*command,manual_sonar_bypass=True)
                     elif self.mode in ('test','auto') and command[0] > 0 and clear_camera_with_no_echo(
                             sensors, straight=self.mode == 'auto' or self.test_name == 'straight',
-                            steering_deg=command[1]):
+                            steering_deg=command[1],
+                            obstacles=self.test_fused if self.mode == 'test' else None):
                         actual=self.io.send(*command,allow_no_echo=True)
                     else:actual=self.io.send(*command)
                     if self.mode == 'auto':
@@ -275,7 +276,13 @@ def main():
     p.add_argument('--heading-trial',action='store_true',help='Turn right and hold heading for checking IMU heading correction')
     p.add_argument('--speed-mps',type=float,default=.3,help='Measured speed at 12%% throttle; default is an estimate')
     p.add_argument('--wheelbase-m',type=float,default=.3);p.add_argument('--wheel-angle-deg',type=float,default=20)
+    p.add_argument('--react-cm',type=float,help=f'Straight/avoid tests: a camera obstacle in the path counts once the sonar reads this near (default {THRESHOLDS.react_cm:.0f})')
+    p.add_argument('--pet-stop-cm',type=float,help=f'Pet test stops on a pet this near by sonar (default {THRESHOLDS.pet_stop_cm:.0f})')
+    p.add_argument('--stop-cm',type=float,help=f'Avoid test stops instead of swerving at this sonar range (default {THRESHOLDS.stop_cm:.0f})')
     args=p.parse_args()
+    try:configure_thresholds(args.react_cm,args.pet_stop_cm,args.stop_cm)
+    except ValueError as e:p.error(str(e))
+    print(f"Sonar fusion: react {THRESHOLDS.react_cm:.0f} cm, pet stop {THRESHOLDS.pet_stop_cm:.0f} cm, stop {THRESHOLDS.stop_cm:.0f} cm",flush=True)
     battery = BatteryTelemetry() if args.hardware else None
     sightings = Sightings(Path.home() / '.local/share/paws-rover/sightings.sqlite3') if args.hardware else None
     runtime=Runtime(HardwareIO() if args.hardware else DemoIO(),manual_without_sonar=args.manual_without_sonar and args.hardware,imu_only_auto=args.imu_only_auto and args.hardware,open_loop_auto=args.open_loop_auto and args.hardware,obstacle_avoidance=args.obstacle_avoidance,speed_mps=args.speed_mps,heading_trial=args.heading_trial,wheelbase_m=args.wheelbase_m,wheel_angle_deg=args.wheel_angle_deg,battery=battery,sightings=sightings)

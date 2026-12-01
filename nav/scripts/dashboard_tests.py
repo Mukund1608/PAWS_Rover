@@ -2,7 +2,11 @@
 import math
 import time
 from paws_nav.obstacle_avoidance import ObstacleAvoider
-from paws_nav.ultrasonic import clear_camera_with_no_echo, straight_path_obstructed
+from paws_nav.ultrasonic import (BACKSTOP_CM, clear_camera_with_no_echo, fuse_obstacles, pet_close_enough,
+                                 straight_path_obstructed)
+
+# Tests where the sonar range decides which camera objects matter (see paws_nav/ultrasonic.py).
+FUSED_TESTS = ('straight', 'avoid', 'pet')
 
 MANUAL_THROTTLE_LIMIT = 0.15
 DRIVE_TEST_THROTTLE = 0.12
@@ -16,6 +20,8 @@ def manual_throttle(target, previous):
     return math.copysign(min(abs(target), abs(previous) + MANUAL_THROTTLE_STEP), target)
 
 class DashboardTests:
+    test_fused = None
+
     def begin_test(self, name):
         self.test_name = name
         self.test_result = 'Checking sensors'
@@ -23,6 +29,7 @@ class DashboardTests:
         self.test_swerved = False
         self.test_angles_seen = set()
         self.test_refused = 0
+        self.test_fused = None  # camera obstacles that matter, set each step for the send path
         self.test_tick = self.test_started
         self.course = []
         if name == 'box':
@@ -38,9 +45,17 @@ class DashboardTests:
         distance = sensors.get('sonar_cm')
         camera = sensors.get('vision_ready')
         straight = self.test_name == 'straight'
-        clear_no_echo = clear_camera_with_no_echo(sensors, straight=straight)
         obstacles = sensors.get('obstacles', [])
+        ignored = 0
+        if self.test_name in FUSED_TESTS:
+            # The sonar says how far; a camera object it does not read as near is ignored.
+            fusion = fuse_obstacles(sensors, obstacles, params=self.test_avoider.params)
+            obstacles, ignored = fusion.obstacles, fusion.ignored
+            self.test_fused = obstacles
+        clear_no_echo = clear_camera_with_no_echo(sensors, straight=straight, obstacles=obstacles)
         pet_detected = max(sensors.get('dog_confidence', 0), sensors.get('cat_confidence', 0)) >= .35
+        pet_stop = pet_close_enough(sensors, params=self.test_avoider.params) \
+            if self.test_name == 'pet' and camera and pet_detected else None
         avoidance = None
         reason = None
         steering = 0.0
@@ -62,8 +77,8 @@ class DashboardTests:
                 return 0., angles[phase]
             reason = (f'Passed: steering commands acknowledged, {readiness}'
                       if len(self.test_angles_seen) == 3 else 'Failed: missing steering acknowledgement')
-        elif self.test_name == 'pet' and camera and pet_detected:
-            reason = 'Passed: pet detected, stopped'
+        elif pet_stop:
+            reason = f'Passed: pet detected ({pet_stop}), stopped'
         elif self.test_name == 'circuit-camera' and camera and (obstacles or pet_detected):
             self.test_result = 'Course paused: detection ahead'
             now = time.monotonic()
@@ -77,10 +92,12 @@ class DashboardTests:
         if reason is None:
             if straight and camera and straight_path_obstructed(obstacles):
                 reason = 'Stopped: camera obstacle in straight path'
+                if distance is not None and math.isfinite(distance) and sensors.get('sonar_state') != 'no_echo':
+                    reason += f' ({distance:.0f} cm)'
             elif sensors.get('sonar_state') == 'no_echo' and not clear_no_echo:
                 reason = 'Stopped: no sonar echo and camera path is not clear'
-            elif not clear_no_echo and (distance is None or not math.isfinite(distance) or distance < 50):
-                reason = 'Stopped: front sonar needs at least 50 cm clearance'
+            elif not clear_no_echo and (distance is None or not math.isfinite(distance) or distance < BACKSTOP_CM):
+                reason = f'Stopped: front sonar needs at least {BACKSTOP_CM:.0f} cm clearance'
             elif self.test_name not in ('straight', 'box', 'circuit') and not camera:
                 reason = 'Failed: fresh camera detection required'
         if reason is None and self.test_name in ('box', 'circuit', 'circuit-camera'):
@@ -110,5 +127,7 @@ class DashboardTests:
             return 0., 0.
         front = 'no echo, camera clear' if clear_no_echo else f'{distance:.0f} cm'
         self.test_result = f'{label if self.course else self.test_name}: {elapsed:.1f} s, front {front}'
+        if ignored:
+            self.test_result += f', {ignored} far camera object(s) ignored'
         return manual_throttle(DRIVE_TEST_THROTTLE, self.previous_manual_throttle), steering
 

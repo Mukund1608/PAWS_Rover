@@ -35,7 +35,7 @@ def test_preflight_and_pet(runtime):
     assert runtime.test_result.startswith("Passed")
     start(runtime, "pet")
     sensors = runtime.io.snapshot()
-    sensors["dog_confidence"] = .9
+    sensors.update(dog_confidence=.9, sonar_cm=80)  # a pet within the pet-stop range (default 100 cm)
     assert runtime.test_step(sensors) == (0, 0)
     assert runtime.test_result.startswith("Passed")
 
