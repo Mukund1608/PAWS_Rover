@@ -1,0 +1,368 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PAWS · Search control</title>
+<style>
+:root{color-scheme:dark;--bg:#111714;--panel:#1c2520;--line:#34443b;--muted:#a6b6ac;--ink:#f1f4eb;--accent:#ceeb82}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}main{max-width:1280px;margin:auto;padding:28px}header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line);padding-bottom:22px}h1{font-size:25px;letter-spacing:-1px;margin:0}.word{font-size:12px;letter-spacing:3px;color:var(--accent)}.pill{padding:7px 13px;border:1px solid var(--line);border-radius:30px;font-size:12px}.hero{margin:26px 0;display:flex;align-items:center;justify-content:space-between;gap:15px}h2{font-size:32px;letter-spacing:-1px;margin:4px 0}p{margin:7px 0}.muted{color:var(--muted)}.grid{display:grid;grid-template-columns:1.4fr 1fr;gap:18px}.panel{border:1px solid var(--line);border-radius:16px;background:var(--panel);padding:22px}.bar{display:flex;justify-content:space-between;align-items:center;gap:12px}.eyebrow{font-size:11px;text-transform:uppercase;letter-spacing:2px;color:var(--muted)}.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}.card{border:1px solid var(--line);border-radius:12px;padding:16px}.value{font-size:23px;margin-top:5px}.controls{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}button,input{font:inherit;border-radius:9px;border:1px solid var(--line);padding:11px 15px;background:#25332b;color:var(--ink)}button{cursor:pointer}button:hover{filter:brightness(1.15)}button:disabled{opacity:.4;cursor:not-allowed}.primary{background:var(--accent);color:#162015;font-weight:700}.stop{background:#6e3333;color:white;font-weight:700}input{width:100px}svg{display:block;width:100%;height:340px;margin-top:10px;background:#151e18;border-radius:10px}.status{min-height:48px;padding:13px;border-left:3px solid var(--accent);margin-top:16px;background:#162019}#error{color:#ffb2a2;min-height:23px}#camera{width:100%;aspect-ratio:16/9;object-fit:contain;background:#111714;border-radius:10px}.scene{position:relative;aspect-ratio:16/9;border-radius:10px;overflow:hidden;background:linear-gradient(#738a8b 0 45%,#4a5e40 46% 100%)}.scene:after{content:'';position:absolute;width:50%;height:70%;background:#b1b09b;bottom:-10%;left:25%;clip-path:polygon(40% 0,60% 0,100% 100%,0 100%)}.cross{position:absolute;z-index:2;left:15%;right:15%;top:22%;bottom:18%;border:1px dashed #d4f2b3;color:#f1ffd8;padding:10px}.sceneLabel{position:absolute;bottom:12px;left:12px;z-index:3;font-size:11px;letter-spacing:2px}.keys{display:flex;gap:8px;margin-top:12px}.keys button{flex:1;touch-action:none}.footer{margin-top:20px;font-size:12px;color:var(--muted)}@media(max-width:800px){main{padding:16px}.grid{grid-template-columns:1fr}.cards{grid-template-columns:1fr 1fr}.hero{align-items:flex-start;flex-direction:column}h2{font-size:26px}}
+[hidden]{display:none!important}
+main{max-width:1150px}
+header{gap:16px;flex-wrap:wrap;padding-bottom:16px}
+.header-actions,.search-heading{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.header-actions{margin-left:auto}
+.diagnostics-toggle{display:flex;align-items:center;gap:8px}
+.diagnostics-toggle input{width:auto;accent-color:var(--accent)}
+.search-heading{justify-content:space-between}
+.search-panel{margin-top:20px}
+.search-panel svg{height:clamp(260px,49vh,485px)}
+.search-panel .controls{align-items:center}
+.search-panel .status{margin-top:14px}
+.camera-panel,#diagnostics{margin-top:16px}
+.camera-panel summary{cursor:pointer}
+.diagnostic-title{font-size:22px;margin:22px 0 10px}
+.diagnostics-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.diagnostics-grid select{max-width:100%;font:inherit}
+@media(max-width:650px){.diagnostics-grid{grid-template-columns:1fr}.header-actions{margin-left:0}.search-panel .controls button{flex:1}.panel{padding:15px}}
+.brand{display:flex;gap:20px;align-items:center;flex-wrap:wrap}
+.battery-indicator{display:inline-flex;align-items:center;gap:10px;font-variant-numeric:tabular-nums}
+.battery-icon{display:flex;gap:2px;padding:3px;border:1px solid currentColor;border-radius:4px;position:relative}
+.battery-icon::after{content:"";position:absolute;right:-4px;top:5px;width:3px;height:7px;background:currentColor;border-radius:0 2px 2px 0}
+.battery-icon span{width:5px;height:10px;border-radius:1px;background:var(--line)}
+.battery-icon span.filled{background:var(--accent)}
+.battery-indicator.low{color:#ffd28b}
+.battery-indicator.low .filled{background:currentColor}
+#batteryWarning{margin:12px 0}
+#cameraPlaceholder{display:grid;place-items:center;aspect-ratio:16/9;border-radius:10px;background:#111714;color:var(--muted);text-align:center;padding:16px}
+.search-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(250px,.48fr);gap:16px;align-items:start;margin-top:20px}
+.search-layout .search-panel{margin-top:0}
+.sightings-panel h2{font-size:24px}
+.sightings-list{display:grid;gap:8px;max-height:215px;overflow:auto;margin:12px 0}
+.sightings-list button{text-align:left}
+.sightings-list button[aria-pressed="true"]{border-color:var(--accent)}
+#sightingPhoto{width:100%;border-radius:10px;margin-top:10px}
+@media(max-width:760px){.search-layout{grid-template-columns:1fr}}
+.search-sidebar{min-width:0}
+.search-sidebar .camera-panel{padding:12px}
+.search-sidebar .camera-panel .bar{margin-top:10px}
+.search-sidebar #camera,.search-sidebar #cameraPlaceholder,.search-sidebar .scene{max-height:180px}
+.search-sidebar #cameraNote:empty{display:none}
+.search-sidebar #sightingPhoto{max-height:155px;object-fit:contain}
+.diagnostics-top,.diagnostics-bottom{display:grid;gap:12px;align-items:stretch;margin-bottom:12px}
+.diagnostics-top{grid-template-columns:repeat(3,minmax(0,1fr)) minmax(240px,1.55fr)}
+.diagnostics-bottom{grid-template-columns:repeat(3,minmax(0,1fr))}
+.diagnostics-top .card,.diagnostics-bottom .panel{min-width:0;padding:12px}
+.diagnostics-top .value{font-size:18px}
+.diagnostics-top .keys{margin-top:6px;gap:5px}
+.diagnostics-top .keys button,.diagnostics-bottom button{padding:6px 9px}
+.diagnostics-bottom .controls{margin-top:7px;align-items:center}
+.diagnostics-bottom select{max-width:100%;font:inherit;margin:5px 0}
+.diagnostics-bottom label{display:block}
+@media(max-width:850px){.diagnostics-top{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:550px){.diagnostics-bottom{grid-template-columns:1fr}.diagnostics-top .manual-card{grid-column:1/-1}}
+#reason:not([hidden]){display:block;margin-top:3px}
+@media(max-width:650px){
+  header{display:grid;grid-template-columns:auto auto minmax(0,1fr);gap:8px 10px}
+  .brand,.header-actions{display:contents}
+  .brand h1{font-size:clamp(18px,5vw,26px);white-space:nowrap}
+  .brand .word{font-size:9px;letter-spacing:1.4px}
+  #batteryIndicator{grid-column:2;grid-row:1;gap:7px;font-size:13px}
+  #batteryState{grid-column:3;grid-row:1;justify-self:start;font-size:clamp(9px,2.6vw,12px);white-space:nowrap}
+  header #shutdownPi{grid-column:1;grid-row:2}
+  header #stop{grid-column:2/4;grid-row:2}
+  header #shutdownPi,header #stop{padding:7px 9px;min-height:38px}
+  header .diagnostics-toggle{grid-column:1/-1;grid-row:3}
+  .diagnostics-top .card:has(#sonar){grid-column:1;grid-row:1}
+  .diagnostics-top .card:has(#vision){grid-column:2;grid-row:1}
+  .diagnostics-top .card:has(#imu){grid-column:1/-1;grid-row:2}
+  .diagnostics-top .manual-card{grid-column:1/-1;grid-row:3}
+}
+.manual-card .keys{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+.manual-card [data-drive="reverse"]{grid-column:2}
+.manual-card .keys button{min-width:0;white-space:normal}
+</style></head><body><main>
+<header>
+  <div class="brand">
+    <div><div class="word">PAWS / ROVER</div><h1>Pet search</h1></div>
+    <div class="battery-indicator" id="batteryIndicator" title="Estimated from pack voltage">
+      <span class="battery-icon" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
+      <span id="batteryPercent" aria-label="Battery estimate unavailable">&mdash;</span>
+    </div>
+    <span class="muted" id="batteryState" hidden>Battery telemetry unavailable</span>
+    <button id="shutdownPi" type="button" disabled>Shut down Pi</button>
+  </div>
+  <div class="header-actions">
+    <label class="diagnostics-toggle"><input type="checkbox" id="diagnosticsToggle" aria-controls="diagnostics"> Diagnostics</label>
+    <button type="button" class="stop" id="stop">STOP ROVER</button>
+  </div>
+</header>
+  <p id="batteryWarning" role="alert" hidden style="color:#ffd28b"><strong>Battery level low. Please turn the rover off and charge the batteries before continuing.</strong></p>
+<p id="shutdownStatus" role="status"></p>
+<div class="search-layout"><section class="panel search-panel" aria-labelledby="searchHeading">
+  <div class="search-heading"><h2 id="searchHeading">Search map</h2><span class="pill" id="progress" hidden>0/0 waypoints reached</span></div>
+  <svg id="route" viewBox="0 0 400 340" aria-label="Planned lawnmower path and estimated rover position"></svg>
+  <div class="controls">
+    <label>Search radius <input id="radius" type="number" min="3" max="20" step="1" value="5"> m</label>
+    <button id="preview">Preview</button><button id="preflight" disabled>Preflight</button><button id="start" class="primary" disabled>Start Search</button>
+  </div>
+  <div class="status" role="status"><strong id="mode">Connecting to rover</strong><span id="reason" hidden></span><p id="preflightResult" hidden></p></div>
+  <div id="error" role="alert"></div>
+</section>
+<aside class="search-sidebar"><section class="panel sightings-panel" aria-labelledby="sightingsHeading">
+  <h2 id="sightingsHeading">Sightings</h2>
+  <p id="sightingStatus" class="muted" role="status">No sightings saved yet.</p>
+  <div id="sightingsList" class="sightings-list"></div>
+  <div id="sightingDetail" hidden>
+    <p id="sightingInfo"></p>
+    <img id="sightingPhoto" alt="Camera frame saved when the rover detected the animal">
+    <button id="returnLiveMap" type="button">Back to live map</button>
+  </div>
+</section>
+<details class="panel camera-panel" id="cameraView" open>
+  <summary>Camera view</summary>
+<div class="bar"><span class="eyebrow">Front camera</span><span class="pill" id="cameraState">Checking</span></div><div style="margin-top:15px"><img id="camera" alt="Live rover camera" hidden><div id="cameraPlaceholder">Waiting for camera...</div><div id="demoScene" class="scene" hidden><div class="cross" id="sceneText">SIMULATED SENSOR VIEW</div><span class="sceneLabel">DEMO · NO LIVE CAMERA</span></div></div>
+<p class="muted" id="cameraNote">No real sensor data is used in demo mode.</p>
+</details></aside></div>
+<section id="diagnostics" hidden aria-labelledby="diagnosticsHeading">
+  <h2 id="diagnosticsHeading" class="diagnostic-title">Diagnostics</h2>
+<div class="diagnostics-top">
+<div class="card"><div class="eyebrow">Front distance</div><div class="value" id="sonar">—</div></div><div class="card"><div class="eyebrow">Heading / acceleration</div><div class="value" id="imu">—</div><div id="gyroState" class="muted" style="font-size:12px"></div><div id="accelState" class="muted" style="font-size:12px">Accelerometer unavailable</div></div><div class="card"><div class="eyebrow">Camera inference</div><div class="value" id="vision">—</div></div>
+<section class="card manual-card">
+<div class="eyebrow">Manual · hold to move (15% forward / 20% reverse)</div><div class="keys"><button data-drive="left">↰ Left</button><button data-drive="forward">↑ Forward</button><button data-drive="right">Right ↱</button><button data-drive="reverse">&#8595; Reverse</button></div>
+</section>
+</div>
+<div class="diagnostics-bottom">
+<section class="panel"><div class="eyebrow">Microphone / audio detection</div><div id="audioState">Checking microphone|</div><p id="micLevels" class="muted"></p><p id="soundDirection" class="muted" aria-live="polite"></p><p id="directionComparison" class="muted"></p><p id="alignedComparison" class="muted"></p><small class="muted" id="audioDetection">Classifier not installed</small></section>
+<section class="panel"><div class="eyebrow">Animal detection</div><div id="animalState" role="status">Checking camera...</div><small>Camera and audio results are independent.</small><div class="controls"><button id="pump" style="touch-action:none">Hold to run water pump</button><span id="pumpState">Pump Off</span></div></section>
+<section class="panel">
+<div class="eyebrow">Rover tests</div>
+<label>Test <select id="testName"><option value="preflight">Stationary preflight</option><option value="straight">Drive straight for 5 seconds</option><option value="pet">Drive until pet detection (10 s limit)</option><option value="avoid">Drive around obstacle (10 s limit)</option><option value="box">Box drive (four timed legs)</option><option value="circuit">Lawnmower circuit (four strips)</option><option value="circuit-camera">Lawnmower circuit with detection pauses</option></select></label>
+<button id="runTest">Start test</button><p id="testResult" role="status">Select a test.</p>
+</section>
+</div>
+<div id="demoControls"><div class="eyebrow" style="margin-top:20px">Try a scenario</div><div class="controls"><button data-event="clear">Clear path</button><button data-event="sonar">Sonar obstacle</button><button data-event="camera">Camera obstacle</button><button data-event="dog">Dog found</button><button data-event="lost">Sensor loss</button></div></div>
+</section>
+</main><script>
+
+const $=id=>document.getElementById(id);const owner=typeof crypto.randomUUID==='function'?crypto.randomUUID():'browser-'+Date.now()+'-'+Math.random().toString(36).slice(2);let token='',state=null,holding=null,busy=false,cameraBusy=false,lastAccelText='',lastAccelAt=0,pumpHolding=false,pumpBusy=false;
+async function pollAudio(){try{const r=await fetch('/api/audio-status');const a=await r.json();const levels = a.audio_channel_rms;
+$('micLevels').textContent = levels ? 'Mic levels: L ' + (levels[0]*100).toFixed(2) + '% | R ' + (levels[1]*100).toFixed(2) + '%' : '';
+const directions = {left: 'Left', center: 'Centered', right: 'Right'};
+$('soundDirection').textContent = 'Sound direction: ' + (directions[a.sound_direction] || 'No clear direction');
+const d=a.direction_comparison, m=a.aligned_comparison;
+$('directionComparison').textContent=d?.event_ms!=null ? 'Waveform '+(directions[d.waveform]||'unclear')+' ('+d.waveform_ms+' ms) | Events '+(directions[d.events]||'unclear')+' ('+d.event_ms+' ms)'+(d.agree?' | Agree':'') : '';
+const score=(v)=>Math.round(v*100)+'%';
+$('alignedComparison').textContent=m ? 'Left dog/cat '+score(m.left_dog)+' / '+score(m.left_cat)+' | Aligned '+score(m.mixed_dog)+' / '+score(m.mixed_cat)+' | '+m.inference_ms+' ms' : '';
+$('audioState').textContent=a.audio_capturing?'Microphone live | '+(a.audio_sample_rate/1000)+' kHz '+(a.audio_capture_channels === 2 ? 'stereo' : 'mono'):'Microphone unavailable';$('audioDetection').textContent=a.audio_error||a.detection_error||(a.detection_ready?'Dog '+Math.round(a.dog_prob*100)+'% | Cat '+Math.round(a.cat_prob*100)+'% | '+(a.dog_present?'Dog heard':a.cat_present?'Cat heard':'No dog/cat detected')+(a.dog_negative_prob!=null?' | Dog negative-emotion score '+Math.round(a.dog_negative_prob*100)+'%':'')+(a.cat_negative_prob!=null?' | Cat negative-emotion score '+Math.round(a.cat_negative_prob*100)+'%':''):'Waiting for classifier')}catch(e){$('audioState').textContent='Audio service unavailable';$('soundDirection').textContent='';$('directionComparison').textContent='';$('alignedComparison').textContent=''}finally{setTimeout(pollAudio,2000)}}
+pollAudio();
+async function command(action,extra={}){if(!token)throw Error('Still connecting');const r=await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json','X-Rover-Token':token},body:JSON.stringify({action,owner,...extra})});const d=await r.json();if(!r.ok)throw Error(d.error||'Request failed');return d}
+async function act(action,extra={}){try{$('error').textContent='';await command(action,extra)}catch(e){$('error').textContent=e.message}}
+function draw(s, sighting=null){const p=s.plan,r=p.radius,k=145/r;const xy=([x,y])=>[200+x*k,170-y*k];const pts=p.points.map(v=>xy(v).join(',')).join(' '),pos=xy(s.position),a=s.yaw*Math.PI/180;const tip=[pos[0]+Math.sin(a)*13,pos[1]-Math.cos(a)*13];
+const marker = sighting ? `<line x1="200" y1="170" x2="${pos[0]}" y2="${pos[1]}" stroke="#ffd28b" stroke-width="2" stroke-dasharray="5 3"/><circle cx="200" cy="170" r="4" fill="#fff"/><circle cx="${pos[0]}" cy="${pos[1]}" r="6" fill="#ffd28b"/><text x="12" y="324" fill="#ffd28b" font-size="13">${sighting.distance_m.toFixed(2)} m from start (estimated)</text>` : '';
+$('route').innerHTML=`<defs><pattern id="grid" width="${k}" height="${k}" patternUnits="userSpaceOnUse"><path d="M ${k} 0 L 0 0 0 ${k}" fill="none" stroke="#2b3d30" stroke-width=".7"/></pattern></defs><rect width="400" height="340" fill="url(#grid)"/><circle cx="200" cy="170" r="145" stroke="#52674b" stroke-dasharray="5 6" fill="none"/><polyline points="${pts}" stroke="#c7e883" stroke-width="2" fill="none" opacity=".75"/><circle cx="${pos[0]}" cy="${pos[1]}" r="7" fill="#effacb"/><path d="M ${pos.join(' ')} L ${tip.join(' ')}" stroke="#fff" stroke-width="3"/><text x="12" y="23" fill="#a6b6ac" font-size="11">LOCAL FORWARD ↑ · RADIUS ${r}m</text>${marker}`}
+let sightings = [];
+let selectedSighting = null;
+
+function renderSightingMap() {
+    const sighting = sightings.find(item => item.id === selectedSighting);
+    if (sighting) {
+        $('searchHeading').textContent = 'Rover position at sighting';
+        $('progress').hidden = true;
+        draw(sighting, sighting);
+    } else {
+        $('searchHeading').textContent = 'Search map';
+        $('progress').hidden = state?.mode !== 'auto';
+        if (state?.search) draw(state.search);
+    }
+}
+
+function selectSighting(item) {
+    selectedSighting = item?.id ?? null;
+    $('sightingDetail').hidden = !item;
+    if (item) {
+        $('sightingInfo').textContent = new Date(item.time).toLocaleString() + ' | ' +
+            item.distance_m.toFixed(2) + ' m from start (estimated)';
+        $('sightingPhoto').src = '/api/sightings/' + item.id;
+    }
+    for (const button of $('sightingsList').children) {
+        button.setAttribute('aria-pressed', String(Number(button.dataset.id) === selectedSighting));
+    }
+    renderSightingMap();
+}
+
+async function pollSightings() {
+    try {
+        const response = await fetch('/api/sightings');
+        if (!response.ok) return;
+        const items = await response.json();
+        if (items.map(item => item.id).join() === sightings.map(item => item.id).join()) return;
+        sightings = items;
+        const buttons = sightings.map(item => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.dataset.id = item.id;
+            button.textContent = (item.animal === 'dog' ? 'Dog' : 'Cat') + ' | ' +
+                new Date(item.time).toLocaleString();
+            button.onclick = () => selectSighting(item);
+            return button;
+        });
+        $('sightingsList').replaceChildren(...buttons);
+        selectSighting(sightings.find(item => item.id === selectedSighting));
+    } catch {
+        // Preserve the last loaded sightings if the rover disconnects.
+    }
+}
+$('returnLiveMap').onclick = () => selectSighting(null);
+pollSightings();
+setInterval(pollSightings, 2000);
+function showBattery(battery){
+    const low = battery && (battery.low_battery || battery.cell_mv.some(mv => mv <= 3500));
+    $('batteryWarning').hidden = !low;
+    const percent = battery ? Math.round(Math.max(0, Math.min(1, (battery.pack_mv - 10500) / 2100)) * 100) : null;
+    $('batteryPercent').textContent = percent === null ? '\u2014' : percent + '%';
+    $('batteryPercent').setAttribute('aria-label', percent === null ? 'Battery estimate unavailable' : 'Estimated battery ' + percent + ' percent');
+    $('batteryIndicator').classList.toggle('low', Boolean(low));
+    const bars = percent === null ? 0 : Math.ceil(percent / 25);
+    $('batteryIndicator').querySelectorAll('.battery-icon span').forEach((bar, index) => bar.classList.toggle('filled', index < bars));
+    const volts = mv => (mv / 1000).toFixed(2) + ' V';
+    $('batteryState').textContent = battery
+        ? volts(battery.pack_mv) + ' pack | ' + (battery.power_mw / 1000).toFixed(2) + ' W'
+        : 'Battery telemetry unavailable';
+}
+async function poll(){try{const r=await fetch('/api/status');if(!r.ok)throw Error('Connection lost');state=await r.json();$('preflight').disabled=testPending||state.mode!=='off'||state.pump_requested||state.shutdown_requested;if(showPreflight){$('preflightResult').textContent=state.test_result;}$('shutdownPi').disabled=shutdownPending||state.shutdown_requested||!state.battery||state.mode!=='off'||state.pump_requested||state.sensors.motor?.length!==2||state.sensors.motor.some(value=>value!==0);$('testResult').textContent=state.test_result;$('runTest').disabled=state.mode!=='off'||state.pump_requested;showBattery(state.battery);const s=state.sensors,n=state.search;$('animalState').textContent=!s.vision_ready?'Camera detection unavailable':[(s.dog_confidence>=.35?'DOG detected ('+Math.round(s.dog_confidence*100)+'%)':null),(s.cat_confidence>=.35?'CAT detected ('+Math.round(s.cat_confidence*100)+'%)':null)].filter(Boolean).join(' | ')||'No dog/cat detected';$('pump').disabled=state.demo||!s.connected||state.mode!=='off';$('pumpState').textContent=s.pump_reported===1?'Pump ON':s.pump_reported===0?'Pump Off':'Pump status unavailable';if(s.accel_ready){lastAccelText=s.accel_model+' acceleration: '+s.accel_mps2.map(v=>(v/9.80665).toFixed(2)).join(', ')+' g (X,Y,Z)';lastAccelAt=performance.now()}const accelAge=performance.now()-lastAccelAt;$('accelState').textContent=s.accel_ready?lastAccelText:lastAccelText&&s.connected&&accelAge<2000?lastAccelText:'Accelerometer unavailable';$('gyroState').textContent=s.gyro_dps ? 'Gyro '+s.gyro_dps.map(v=>v.toFixed(1)).join(', ')+' °/s (X,Y,Z)' : s.accel_model==='BMI270'?'Gyro unavailable':'';const moving = typeof s.motor?.[0] === 'number' && Math.abs(s.motor[0]) > 0;
+$('mode').textContent = moving ? 'Rover in motion' : s.motor || (state.demo && state.mode === 'off') ? 'Rover idle' : 'Motor status unavailable';$('sonar').textContent=s.sonar_cm==null?(s.sonar_state==='no_echo'?'No echo':'Unavailable'):Math.round(s.sonar_cm)+' cm';$('imu').textContent=state.open_loop_auto?Number(n.yaw).toFixed(1)+'\u00b0 estimated':s.imu_ready?Number(s.yaw_deg).toFixed(1)+'°':'Calibrating / missing';$('vision').textContent=s.vision_ready?(s.detector_backend||(state.demo?'Simulated':'Ready')):'Unavailable';const reason = (n.reason || '').replace(/stopped for operator/gi, 'search paused').replace(/operator stopped/gi, 'Rover stopped');
+$('reason').hidden = state.mode !== 'auto' && (!reason || /^(Rover stopped|Ready to preview)$/.test(reason));
+$('reason').textContent = reason;$('progress').textContent=`${Math.min(n.waypoint,n.plan.points.length)}/${n.plan.points.length} waypoints reached`;$('start').disabled=state.mode!=='off'||!s.connected||(!state.open_loop_auto&&!s.imu_ready)||((state.obstacle_avoidance??(!state.open_loop_auto&&!state.imu_only_auto))&&(!s.vision_ready||(s.sonar_cm==null?!(s.clear_no_echo_for_start):s.sonar_cm<40)));$('preview').disabled=state.mode!=='off';$('demoControls').hidden=!state.demo;$('demoScene').hidden=!state.demo;$('sightingStatus').textContent=state.sighting_status||(sightings.length?'Select a sighting to review.':'No sightings saved yet.');renderSightingMap()}catch(e){showBattery(null);$('error').textContent='Connection lost — commands will stop';$('start').disabled=true}}
+async function pumpSend(){if(!pumpHolding||pumpBusy)return;pumpBusy=true;try{await command('pump',{on:true})}catch(e){pumpHolding=false;$('error').textContent=e.message}finally{pumpBusy=false;if(!pumpHolding)command('pump',{on:false}).catch(()=>{})}}
+function pumpRelease(){pumpHolding=false;command('pump',{on:false}).catch(()=>{})}
+$('pump').onpointerdown=e=>{e.preventDefault();$('pump').setPointerCapture(e.pointerId);pumpHolding=true;pumpSend()};
+$('pump').onpointerup=$('pump').onpointercancel=$('pump').onlostpointercapture=pumpRelease;
+$('pump').onkeydown=e=>{if([' ','Enter'].includes(e.key)){e.preventDefault();pumpHolding=true;pumpSend()}};
+$('pump').onkeyup=e=>{if([' ','Enter'].includes(e.key))pumpRelease()};
+setInterval(()=>{if(pumpHolding&&!document.hidden)pumpSend()},150);
+const diagnostics = $('diagnostics');
+const diagnosticsToggle = $('diagnosticsToggle');
+let testPending = false, showPreflight = false, diagnosticRun = false;
+async function startTest(name, diagnostic) {
+    if (testPending) return;
+    testPending = true;
+    diagnosticsToggle.disabled = true;
+    diagnosticRun = diagnostic;
+    showPreflight = !diagnostic;
+    $('preflightResult').hidden = diagnostic;
+    if (!diagnostic) $('preflightResult').textContent = 'Starting preflight?';
+    try {
+        $('error').textContent = '';
+        await command('test', {test:name});
+        await poll();
+    } catch (error) {
+        $('error').textContent = error.message;
+        if (showPreflight) $('preflightResult').textContent = error.message;
+    } finally {
+        testPending = false;
+        diagnosticsToggle.disabled = false;
+    }
+}
+$('runTest').onclick = () => startTest($('testName').value, true);
+$('preflight').onclick = () => startTest('preflight', false);
+diagnosticsToggle.checked = false;
+diagnosticsToggle.onchange = async () => {
+    if (diagnosticsToggle.checked) {
+        diagnostics.hidden = false;
+        $('batteryState').hidden = false;
+        return;
+    }
+    const wasHolding = holding || pumpHolding;
+    holding = null;
+    pumpHolding = false;
+    if (wasHolding || (diagnosticRun && state?.mode === 'test' && state.owner === owner)) {
+        diagnosticsToggle.disabled = true;
+        try {
+            await command('stop');
+            await poll();
+        } catch (error) {
+            diagnosticsToggle.checked = true;
+            $('error').textContent = 'Could not stop diagnostic controls: ' + error.message;
+            return;
+        } finally {
+            diagnosticsToggle.disabled = false;
+        }
+    }
+    diagnostics.hidden = true;
+    $('batteryState').hidden = true;
+};
+let shutdownPending = false;
+$('shutdownPi').onclick = async () => {
+    if (!window.confirm('Shut down the Pi and cut its 5 V power?')) return;
+    shutdownPending = true;
+    $('shutdownPi').disabled = true;
+    $('shutdownStatus').textContent = 'Sending shutdown request?';
+    try {
+        await command('shutdown');
+        $('shutdownStatus').textContent = 'Shutdown requested. Wait for the Pi to power off.';
+    } catch (error) {
+        $('shutdownStatus').textContent = error.message;
+    } finally {
+        shutdownPending = false;
+    }
+};
+$('start').onclick=()=>{selectSighting(null);act('start',{radius:Number($('radius').value)});};$('preview').onclick=()=>act('preview',{radius:Number($('radius').value)});$('stop').onclick=()=>{pumpHolding=false;holding=null;act('stop')};
+document.querySelectorAll('[data-event]').forEach(b=>b.onclick=()=>{$('sceneText').textContent=b.textContent.toUpperCase();act('inject',{value:b.dataset.event})});
+document.querySelectorAll('[data-drive]').forEach(b=>{b.onpointerdown=e=>{e.preventDefault();b.setPointerCapture(e.pointerId);holding=b.dataset.drive;manual()};b.onpointerup=b.onpointercancel=b.onlostpointercapture=()=>{if(holding){holding=null;act('stop')}}});
+async function manual(){if(!holding||busy)return;busy=true;try{await command('manual',{throttle:holding==='reverse'?-.20:.2,steering:holding==='left'?-30:holding==='right'?30:0})}catch(e){holding=null;$('error').textContent=e.message}finally{busy=false}}
+setInterval(()=>{if(document.hidden)return;if(holding)manual();else if(state&&state.owner===owner&&['auto','test'].includes(state.mode))command('heartbeat').catch(e=>{$('error').textContent=e.message})},150);
+function leave(){pumpHolding=false;holding=null;if(token)fetch('/api/control',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json','X-Rover-Token':token},body:JSON.stringify({action:'stop',owner})}).catch(()=>{})}document.addEventListener('visibilitychange',()=>{if(document.hidden)leave()});window.addEventListener('blur',leave);window.addEventListener('pagehide',leave);
+let cameraRetryAt = 0;
+let currentCameraURL = null;
+
+function clearCameraFrame() {
+    if (currentCameraURL) URL.revokeObjectURL(currentCameraURL);
+    currentCameraURL = null;
+    $('camera').removeAttribute('src');
+    $('camera').hidden = true;
+}
+
+async function camera() {
+    if (!state || document.hidden || !$('cameraView').open || cameraBusy) return;
+    if (state.demo) {
+        clearCameraFrame();
+        $('cameraPlaceholder').hidden = true;
+        $('cameraState').textContent = 'Simulation';
+        $('cameraNote').textContent = 'Simulated camera view.';
+        return;
+    }
+    if (performance.now() < cameraRetryAt) return;
+    cameraBusy = true;
+    let nextURL;
+    try {
+        const response = await fetch('/camera.jpg', {cache:'no-store', signal:AbortSignal.timeout(2500)});
+        if (!response.ok) throw new Error('Camera unavailable');
+        nextURL = URL.createObjectURL(await response.blob());
+        const frame = new Image();
+        frame.src = nextURL;
+        await frame.decode();
+        if (!$('cameraView').open) return;
+        const oldURL = currentCameraURL;
+        $('camera').src = nextURL;
+        currentCameraURL = nextURL;
+        nextURL = null;
+        if (oldURL) URL.revokeObjectURL(oldURL);
+        $('camera').hidden = false;
+        $('cameraPlaceholder').hidden = true;
+        $('cameraState').textContent = 'Live';
+        $('cameraNote').textContent = '';
+    } catch {
+        clearCameraFrame();
+        $('cameraPlaceholder').textContent = 'Camera unavailable';
+        $('cameraPlaceholder').hidden = false;
+        $('cameraState').textContent = 'Unavailable';
+        $('cameraNote').textContent = 'The preview will reconnect automatically.';
+        cameraRetryAt = performance.now() + 2000;
+    } finally {
+        if (nextURL) URL.revokeObjectURL(nextURL);
+        cameraBusy = false;
+    }
+}
+$('cameraView').addEventListener('toggle', () => {
+    if (!$('cameraView').open) return;
+    cameraRetryAt = 0;
+    camera();
+});
+fetch('/api/token').then(r=>r.json()).then(d=>{token=d.token;poll()}).catch(()=>{$('error').textContent='Could not connect'});setInterval(poll,400);setInterval(camera,250);
+</script></body></html>
+
