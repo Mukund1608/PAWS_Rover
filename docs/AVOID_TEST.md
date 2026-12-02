@@ -46,6 +46,23 @@ Safety checks: stops if the gyro, camera or sonar data is missing; if the headin
 steering after 1 m of swerve (wrong gyro or steering sign); if the swerve has not cleared in 3 m; on a control
 timing gap; and at the timeout (twice the route time plus 8 s).
 
+### "Not coming back" stops (added after the Dec 2 rover run)
+
+On the real rover a run swerved out, then stayed on the diagonal (3.7 m sideways) and had to be stopped by hand.
+These checks stop the rover early with a message saying which one fired:
+
+| Stop message | Rule | Settings |
+|---|---|---|
+| `heading not returning` | In the pass phase, after 1.0 m of driving the rover must be within 20 deg of the original heading | `return_check_m`, `return_yaw_deg` |
+| `not rejoining the line` | In the rejoin phase, after 1.5 m of driving it must be at least 0.2 m closer to the line | `rejoin_check_m`, `rejoin_gain_m` |
+| `drifted ... m sideways` | Estimated offset from the line is more than 1.5 m (normal detours peak near 0.9 m) | `max_offset_m` |
+| `sonar blind ... while angled` | In the pass phase, no sonar echo for 1.0 s while more than 20 deg off the line (a wall seen at an angle bounces the pulse away, so "no echo" is not "clear") | `blind_s`, `blind_yaw_deg` |
+
+In the simulator, a rover that cannot steer back stops about 1 m past the chair, 1.0-1.3 m sideways.
+Cost: a detour that genuinely needs more room, or a return turn that is much weaker than expected (the sim
+stops at about half strength), will stop early. The message says which rule fired, so that limit can be loosened
+in `DetourSettings` (nav/paws_nav/detour.py). No echo while heading straight is normal (nothing within 4 m), so it is not a stop.
+
 ## Settings
 
 | Flag (`rover_dashboard.py`) | Default | Meaning |
@@ -70,7 +87,8 @@ room is too short for a 10 m route in a straight line. Options:
 Every real-rover run (not the simulator) writes to `nav/test_runs/` in the folder the dashboard runs from
 (git-ignored):
 
-- `<date>_<time>_<test>.json`: settings, events (swerve start, clearance, rejoin, sonar lost/back), the outcome,
+- `<date>_<time>_<test>.json`: saved every 2 s while the test runs (result "in progress" if the rover lost
+  power or crashed mid-run) and finalised when it ends. Contains settings, events (swerve start, clearance, rejoin, sonar lost/back), the outcome,
   and a sample every 0.1 s: sonar state and cm, motor feedback, yaw, the command sent, every camera object
   (label, left/right bearing, closeness), and for the avoid test the phase, estimated x/y/yaw, side and detour count.
 - `SUMMARY.md`: one row per run (result, seconds, route y, detours, max offset, minimum sonar).
@@ -103,4 +121,6 @@ Fill in from `SUMMARY.md` after each session.
 
 | Date | Setup | Result | Notes |
 |---|---|---|---|
-| | | | |
+| Dec 2, run 1 | Pi over Wi-Fi, 10 m route, 150/60 cm | Stopped at 53 cm, no swerve | Sonar saw something dead ahead closing from 144 cm; the camera only saw a person at 24-33 deg (outside the path), so no swerve started. Stopped at 60 cm by design. |
+| Dec 2, run 2 | same | Swerved right, stopped at 32 cm in the pass phase | Swerve worked: yaw 0 to 44 deg in about 2 s (about 40 deg/s, matches the 0.8 m turning radius). Max offset 0.83 m. Something about 32 cm away on the right ended it. |
+| Dec 2, run 3 | same | Operator stopped at 13.9 s | Stayed on the diagonal: offset 3.74 m, route y 5.36 m, min sonar 89 cm, nothing stopped it. Log file saved empty (power lost?), so the cause is unconfirmed. Led to the "not coming back" stops above. |

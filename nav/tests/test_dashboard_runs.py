@@ -298,3 +298,27 @@ def test_a_log_that_cannot_be_written_does_not_stop_the_test(tmp_path):
     log = RunLogger(blocker / 'sub', 'avoid')
     log.sample(0., sonar_cm=100.)
     assert log.finish('Stopped: test') is None
+
+
+def test_the_log_is_saved_while_the_test_runs_so_a_crash_keeps_it(tmp_path):
+    import json
+    from run_logger import RunLogger
+    clock = [1000.]
+    log = RunLogger(tmp_path, 'avoid', {'route_m': 10}, wall_clock=lambda: clock[0], live=lambda: ([(1.0, 'swerve')], {'max_offset_m': .5}))
+    log.sample(0., sonar_cm=150.)
+    assert not list(tmp_path.glob('*.json'))  # nothing yet: less than 2 s have passed
+    clock[0] += 2.5
+    log.sample(2.5, sonar_cm=120.)
+    saved = list(tmp_path.glob('*_avoid.json'))
+    assert len(saved) == 1  # saved by itself; the test has not ended (power could be cut here)
+    record = json.loads(saved[0].read_text())
+    assert record['result'].startswith('in progress') and len(record['samples']) == 2
+    assert record['events'] == [[1.0, 'swerve']] and record['extra']['max_offset_m'] == .5
+    assert not list(tmp_path.glob('*.tmp'))
+    clock[0] += 3.
+    log.sample(5.5, sonar_cm=90.)
+    log.finish('Stopped: test', events=[(5.5, 'stop')], extra={'max_offset_m': .7})
+    final = json.loads(saved[0].read_text())
+    assert final['result'] == 'Stopped: test' and len(final['samples']) == 3 and final['extra']['max_offset_m'] == .7
+    assert len(list(tmp_path.glob('*_avoid.json'))) == 1 and not list(tmp_path.glob('*.tmp'))
+    assert (tmp_path / 'SUMMARY.md').read_text().count('| avoid |') == 1  # the summary row is written once, at the end

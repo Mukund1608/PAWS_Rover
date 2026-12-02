@@ -34,7 +34,9 @@ class DashboardTests:
             settings = asdict(self.detour.s)
         self.run_log = None
         if self.test_log_dir is not None and not getattr(self.io, 'demo', False):
-            self.run_log = RunLogger(self.test_log_dir, name, settings)
+            course = self.detour
+            self.run_log = RunLogger(self.test_log_dir, name, settings,
+                                     live=(lambda: (list(course.events), dict(max_offset_m=round(course.max_offset, 2)))) if course else None)
         self.test_angles_seen = set()
         self.test_refused = 0
         self.test_tick = self.test_started

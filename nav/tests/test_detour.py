@@ -38,9 +38,12 @@ class Box:
 
 
 class Sim:
-    def __init__(self, boxes, settings=None, wall_y=None, yaw_sign=1, sonar=lambda t: True, speed=.55):
+    def __init__(self, boxes, settings=None, wall_y=None, yaw_sign=1, sonar=lambda t: True, speed=.55,
+                 left_steer_scale=1., wall_blind_deg=None):
         self.course = DetourCourse(settings or DetourSettings())
         self.boxes, self.wall_y, self.yaw_sign, self.sonar_on, self.speed = boxes, wall_y, yaw_sign, sonar, speed
+        self.left_steer_scale = left_steer_scale  # 0 = the wheels will not steer left at all (broken servo/linkage)
+        self.wall_blind_deg = wall_blind_deg  # the wall gives no echo when the beam hits it more than this far off square
         self.px = self.py = 0.
         self.yaw = 0.
         self.t = 0.
@@ -61,6 +64,8 @@ class Sim:
                     best = d
             if self.wall_y is not None:
                 c = math.cos(math.radians(angle))
+                if self.wall_blind_deg is not None and abs(angle) > self.wall_blind_deg:
+                    continue
                 if c > 1e-6 and (self.wall_y - oy) / c <= 4.:
                     d = (self.wall_y - oy) / c
                     best = d if best is None or d < best else best
@@ -94,8 +99,8 @@ class Sim:
             if reason:
                 self.result = reason
                 return self
-            self.steer = steering
-            delta = math.radians(steering / 30. * WHEEL_ANGLE_AT_FULL)
+            self.steer = steering * (self.left_steer_scale if steering < 0 else 1.)
+            delta = math.radians(self.steer / 30. * WHEEL_ANGLE_AT_FULL)
             self.yaw += math.degrees(self.speed * DT / WHEELBASE * math.tan(delta))
             self.px += self.speed * DT * math.sin(math.radians(self.yaw))
             self.py += self.speed * DT * math.cos(math.radians(self.yaw))
@@ -217,3 +222,63 @@ def test_missing_gyro_or_camera_stops():
     assert 'gyro' in course.step(dict(ok, imu_ready=False), .1, .1, True)[0]
     assert 'camera' in course.step(dict(ok, vision_ready=False), .2, .1, True)[0]
     assert 'timing' in course.step(ok, .3, 1.5, True)[0]
+
+
+# ---- stop-if-it-is-not-working checks ----------------------------------------------------
+
+def test_wheels_that_will_not_steer_back_are_stopped_within_a_metre_or_so():
+    # swerves right fine, but cannot steer left to straighten up: the run-3 failure on the real rover
+    sim = Sim([Box(0, 3.0)], wall_y=7., left_steer_scale=0.).run()
+    assert sim.result.startswith('Stopped:') and ('heading not returning' in sim.result or 'sonar blind' in sim.result), sim.result
+    assert abs(sim.px) < 1.6 and sim.py < 5.5, (sim.px, sim.py)  # well short of a wall 7 m away
+
+
+def test_a_drift_past_the_sideways_limit_stops_the_rover():
+    # turning back is too weak to straighten up, so the heading check is relaxed to let the offset limit act
+    settings = DetourSettings(return_check_m=3., return_yaw_deg=45., blind_s=10.)
+    sim = Sim([Box(0, 3.0)], settings, wall_y=12., left_steer_scale=0.).run()
+    assert sim.result.startswith('Stopped:') and 'sideways' in sim.result, sim.result
+    assert 1.5 <= abs(sim.px) < 1.9
+
+
+def test_a_rover_that_never_comes_back_toward_the_line_is_stopped_in_the_rejoin_phase():
+    settings = DetourSettings(max_offset_m=4.)
+    sim = Sim([Box(0, 3.0)], settings, wall_y=12.)
+    original = sim.course.step
+
+    def jam_rejoin(sensors, elapsed, dt, moving):
+        reason, steering, phase = original(sensors, elapsed, dt, moving)
+        return reason, (steering if phase != 'Rejoining original line' else 0.), phase  # drives on straight
+
+    sim.course.step = jam_rejoin
+    sim.run()
+    assert sim.result.startswith('Stopped:') and 'not rejoining' in sim.result, sim.result
+
+
+def test_angled_toward_a_wall_that_gives_no_echo_stops_after_a_second():
+    # wall 6 m away reflects the pulse away when the rover is angled more than 25 degrees to it
+    settings = DetourSettings(return_check_m=3., return_yaw_deg=45., max_offset_m=5.)
+    sim = Sim([Box(0, 3.0)], settings, wall_y=5.5, left_steer_scale=0., wall_blind_deg=25.).run()
+    assert sim.result.startswith('Stopped:') and 'sonar blind' in sim.result, sim.result
+    assert sim.py < 5.0  # stopped before the wall
+    assert any('no echo' in text for _, text in sim.course.events)
+
+
+def test_open_space_with_no_echo_while_driving_straight_is_not_a_stop():
+    # nothing within 4 m ahead: no echo is normal, the detour must still finish
+    sim = Sim([Box(0, 3.0)], wall_y=40.).run()
+    assert sim.result.startswith('Passed'), sim.result
+
+
+def test_normal_detours_stay_inside_the_new_limits():
+    for chair in (Box(0, 3.0), Box(-.15, 3.0), Box(.15, 3.0), Box(0, 3.0, width=1.0, depth=.5)):
+        sim = Sim([chair], wall_y=12.).run()
+        assert sim.result.startswith('Passed'), (sim.result, sim.trace[-3:])
+        assert sim.course.max_offset < 1.2, sim.course.max_offset
+
+
+@pytest.mark.parametrize('changes', [dict(max_offset_m=.5), dict(blind_s=0), dict(return_yaw_deg=1),
+                                     dict(return_check_m=0), dict(rejoin_gain_m=2.), dict(blind_yaw_deg=60)])
+def test_bad_safety_settings_are_rejected(changes):
+    with pytest.raises(ValueError):
+        DetourSettings(**changes).validate()

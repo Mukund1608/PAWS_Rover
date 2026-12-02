@@ -45,6 +45,14 @@ class DetourSettings:
     finish_tol_m: float = .3  # at the end of the route the rover must be within this of the line
     swerve_max_m: float = 3.  # give up if this far along without gaining the clearance
     timeout_s: Optional[float] = None  # default: twice the route time plus 8 s
+    # Stop-if-it-is-not-working limits (the rover must not wander off at a wall):
+    max_offset_m: float = 1.5  # stop if this far sideways of the original line (a normal detour peaks near 0.9 m)
+    return_check_m: float = 1.0  # after this much driving in the pass phase the rover must be nearly straight again
+    return_yaw_deg: float = 20.  # ... within this many degrees of the original heading
+    rejoin_check_m: float = 1.5  # after this much driving in the rejoin phase it must have come back toward the line
+    rejoin_gain_m: float = .2  # ... by at least this much
+    blind_s: float = 1.  # stop if the sonar has no echo this long while still angled off the line in the pass phase
+    blind_yaw_deg: float = 20.  # "angled": a wall seen at this angle bounces the sonar pulse away, so no echo is not "clear"
 
     def validate(self):
         if not 3 <= self.route_m <= 30:
@@ -53,6 +61,11 @@ class DetourSettings:
             raise ValueError('Speed must be 0.1-1.5 m/s')
         if not SONAR_MIN_CM < self.backstop_cm <= self.stop_cm < self.trigger_cm <= SONAR_MAX_CM:
             raise ValueError('Need backstop_cm <= stop_cm < trigger_cm <= 400')
+        if not self.clearance_m < self.max_offset_m <= 5:
+            raise ValueError('Need clearance_m < max_offset_m <= 5 m')
+        if not (.3 <= self.return_check_m <= 3 and 5 <= self.return_yaw_deg <= 45 and .5 <= self.rejoin_check_m <= 5
+                and 0 < self.rejoin_gain_m < 1 and .2 <= self.blind_s <= 10 and 5 <= self.blind_yaw_deg <= 45):
+            raise ValueError('Bad return/rejoin/blind check settings')
         return self
 
     @property
@@ -79,6 +92,8 @@ class DetourCourse:
         self.max_offset = 0.
         self.near_count = 0
         self.sonar_lost = False
+        self.blind_since = None  # elapsed time the rover became angled AND the sonar had no echo
+        self.rejoin_x0 = 0.  # |x| when the rejoin phase began
         self.events = []
         self.last_range_cm = None
 
@@ -146,6 +161,9 @@ class DetourCourse:
             self.x += travel * math.sin(math.radians(self.yaw))
             self.y += travel * math.cos(math.radians(self.yaw))
         self.max_offset = max(self.max_offset, abs(self.x))
+        if abs(self.x) > s.max_offset_m:
+            return (f'Stopped: drifted {abs(self.x):.1f} m sideways of the line (limit {s.max_offset_m:.1f} m), '
+                    f'phase {self.phase}'), 0., PHASE_TEXT[self.phase]
 
         if self.y >= s.route_m:
             return self.finish(elapsed)
@@ -162,6 +180,19 @@ class DetourCourse:
         elif range_cm is not None and self.sonar_lost:
             self.sonar_lost = False
             self.event(elapsed, f'sonar echo back at {range_cm:.0f} cm')
+
+        # No echo while heading straight means nothing within 4 m. No echo while angled off the line may be a
+        # wall the pulse bounced off, so after blind_s of that the rover stops instead of driving on blind.
+        # Only in the pass phase, where the rover should already be nearly straight. The swerve and the rejoin are
+        # angled on purpose, and are bounded by their own limits (clearance/3 m, not-rejoining check, offset cap).
+        if self.phase == PASS and range_cm is None and abs(self.yaw) > s.blind_yaw_deg:
+            if self.blind_since is None:
+                self.blind_since = elapsed
+            elif elapsed - self.blind_since > s.blind_s:
+                return (f'Stopped: sonar blind for {elapsed - self.blind_since:.1f} s while angled {self.yaw:+.0f} deg '
+                        f'(phase {self.phase}), cannot see ahead'), 0., PHASE_TEXT[self.phase]
+        else:
+            self.blind_since = None
 
         if self.phase in (SWERVE, PASS):
             if range_cm is not None and range_cm <= s.backstop_cm:
@@ -190,13 +221,21 @@ class DetourCourse:
             else:
                 return None, self.steer(self.side * s.out_heading_deg), PHASE_TEXT[SWERVE]
         if self.phase == PASS:
-            if self.y >= self.pass_until_y:
+            if self.phase_distance >= s.return_check_m and abs(self.yaw) > s.return_yaw_deg:
+                return (f'Stopped: heading not returning (still {self.yaw:+.0f} deg after {self.phase_distance:.1f} m '
+                        f'of straightening up; check the steering both ways)'), 0., PHASE_TEXT[PASS]
+            if self.y >= self.pass_until_y and abs(self.yaw) <= s.return_yaw_deg:
+                self.rejoin_x0 = abs(self.x)
                 self.set_phase(REJOIN, elapsed, 'past the obstacle, steering back to the line')
             else:
                 return None, self.steer(0.), PHASE_TEXT[PASS]
         if self.phase == REJOIN:
             if abs(self.x) <= s.line_tol_m and abs(self.yaw) <= 10:
                 self.set_phase(FOLLOW, elapsed, 'back on the original line')
+            elif (self.phase_distance >= s.rejoin_check_m
+                  and abs(self.x) > max(self.rejoin_x0 - s.rejoin_gain_m, s.line_tol_m)):
+                return (f'Stopped: not rejoining the line (still {self.x:+.2f} m off after '
+                        f'{self.phase_distance:.1f} m of rejoin)'), 0., PHASE_TEXT[REJOIN]
             else:
                 target = max(-s.out_heading_deg, min(s.out_heading_deg, math.degrees(math.atan2(-self.x, 1.))))
                 return None, self.steer(target), PHASE_TEXT[REJOIN]
