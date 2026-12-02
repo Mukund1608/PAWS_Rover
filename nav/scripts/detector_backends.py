@@ -284,7 +284,7 @@ def detect(model, frame_bgr, conf, imgsz, obstacle_classes, hfov_deg):
             "label": label,
             "conf": float(box.conf[0].item()),
             "box": (x1, y1, x2, y2),
-            "obstacle": bbox_to_obstacle(x1, y1, x2, y2, width, height, hfov_deg, label=label),
+            "obstacle": bbox_to_obstacle(x1, y1, x2, y2, width, height, hfov_deg, label=label, confidence=float(box.conf[0].item())),
         }
         (pets if label in PET_CLASSES else obstacles).append(det)
     return pets, obstacles

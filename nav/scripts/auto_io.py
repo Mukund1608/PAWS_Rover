@@ -88,7 +88,7 @@ class HardwareIO:
             imu = self.link.latest_imu() if acc and acc[0] == 270 else None
             return dict(connected=status['motor'] is not None,pump_reported=(self.link._latest('PUMP',.5) or (None,))[0],motor=status['motor'],transport=self.link.port,imu_ready=bool(att and att[1]),
                         accel_ready=acc is not None,accel_model=('BMI270' if acc[0] == 270 else 'KX'+str(int(acc[0]))) if acc else None,accel_mps2=list(acc[1:]) if acc else None,
-                        gyro_dps=list(imu[3:]) if imu else None, yaw_deg=att[0] if att else None,sonar_cm=status['sonar_cm'], sonar_state=status.get('sonar_state', 'unavailable'),
+                        gyro_dps=list(imu[3:]) if imu else None, yaw_deg=att[0] if att else None,sonar_cm=status['sonar_cm'], recent_sonar_ranges=status['recent_sonar_ranges'], sonar_state=status.get('sonar_state', 'unavailable'),
                         detector_backend=v.get('backend') if ready else None,vision_ready=ready,frame_id=v.get('frame_id'),sighting_jpeg=v.get('sighting_jpeg') if ready else None,dog_confidence=v.get('dog_confidence',0),cat_confidence=v.get('cat_confidence',0),
                         obstacles=v.get('obstacles',[]),camera_error=error or (None if ready else 'Camera/inference stale'),demo=False)
         except Exception as e:

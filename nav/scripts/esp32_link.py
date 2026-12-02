@@ -1,4 +1,5 @@
 """One exclusive UART owner; fresh CSV sensors. no automatic drive keepalive."""
+from collections import deque
 import math
 import os
 import threading
@@ -46,6 +47,7 @@ class Esp32Link:
         self._state_lock=threading.RLock()
         self._write_lock=threading.Lock()
         self._samples={}
+        self._sonar_ranges=deque(maxlen=3)
         self._started=clock();self._last_motor=self._started;self.port=port or os.environ.get('PAWS_ESP32_PORT') or DEFAULT_PORT
         self._running=True
         if transport is None:
@@ -79,7 +81,9 @@ class Esp32Link:
     def _handle_line(self,line):
         fields=line.split(',');kind=fields[0]
         if kind=='READY':
-            with self._state_lock:self._samples.clear()
+            with self._state_lock:
+                self._samples.clear()
+                self._sonar_ranges.clear()
             return
         sizes={'IMU':6,'SONAR':1,'MOTOR':2,'ATT':2,'ACC':4,'PUMP':1}
         if kind not in sizes:return
@@ -87,6 +91,7 @@ class Esp32Link:
         if len(fields) == 2 and kind == 'SONAR' and fields[1] in ('NO_ECHO', 'NO_RANGE'):
             with self._state_lock:
                 self._samples[kind] = ((), self._clock())
+                self._sonar_ranges.clear()
             return
         try:
             if len(fields)!=sizes[kind]+1:raise ValueError()
@@ -100,7 +105,15 @@ class Esp32Link:
                 if values[0] not in (132,134,270) or any(abs(v)>limit+.01 for v in values[1:]):raise ValueError()
         except ValueError:values=None
         with self._state_lock:
-            self._samples[kind]=(values,self._clock())
+            now = self._clock()
+            self._samples[kind]=(values, now)
+            if kind == 'SONAR':
+                if values is None:
+                    self._sonar_ranges.clear()
+                else:
+                    if self._sonar_ranges and now - self._sonar_ranges[-1][1] >= .35:
+                        self._sonar_ranges.clear()
+                    self._sonar_ranges.append((values[0], now))
             if kind=='MOTOR' and values is not None:self._last_motor=self._clock()
     def _latest(self,kind,ttl):
         with self._state_lock:
@@ -114,9 +127,12 @@ class Esp32Link:
         value=self._latest('SONAR',.35)
         return value[0] if value else None
     def status(self):
-        sonar = self._latest('SONAR', .35)
+        with self._state_lock:
+            sonar = self._latest('SONAR', .35)
+            now = self._clock()
+            recent = tuple(cm for cm, at in self._sonar_ranges if 0 <= now-at < .6) if sonar else ()
         return dict(accel=self.latest_accel(),attitude=self.latest_attitude(),imu=self.latest_imu(),
-                    sonar_cm=sonar[0] if sonar else None,
+                    sonar_cm=sonar[0] if sonar else None, recent_sonar_ranges=recent,
                     sonar_state='no_echo' if sonar == () else 'range' if sonar else 'unavailable',
                     motor=self._latest('MOTOR',.5))
     def send_command(self,throttle,steering_deg,*,manual_sonar_bypass=False,allow_no_echo=False):

@@ -19,7 +19,7 @@ from battery_telemetry import BatteryTelemetry
 from sightings import Sightings
 
 from dashboard_tests import DashboardTests, MANUAL_THROTTLE_LIMIT, manual_throttle
-from paws_nav.ultrasonic import clear_camera_with_no_echo
+from paws_nav.ultrasonic import fresh_no_echo, path_obstacle, sonar_stop_reason
 
 MANUAL_REVERSE_LIMIT = 0.20
 
@@ -165,9 +165,7 @@ class Runtime(DashboardTests):
                             self.stop('Manual forward blocked: no echo or obstacle');command=(0.,0.)
                     if (self.mode=='manual' and self.manual_without_sonar) or (self.mode=='auto' and not self.auto.require_obstacles and (self.imu_only_auto or self.open_loop_auto)):
                         actual=self.io.send(*command,manual_sonar_bypass=True)
-                    elif self.mode in ('test','auto') and command[0] > 0 and clear_camera_with_no_echo(
-                            sensors, straight=self.mode == 'auto' or self.test_name == 'straight',
-                            steering_deg=command[1]):
+                    elif self.mode in ('test','auto') and command[0] > 0 and fresh_no_echo(sensors):
                         actual=self.io.send(*command,allow_no_echo=True)
                     else:actual=self.io.send(*command)
                     if self.mode == 'auto':
@@ -198,7 +196,10 @@ class Runtime(DashboardTests):
         with self.lock:
             sensors={k:v for k,v in self.sensors.items() if k not in ('obstacles', 'sighting_jpeg')}
             sensors['camera_obstacles']=len(self.sensors.get('obstacles',[]))
-            sensors['clear_no_echo_for_start']=bool(clear_camera_with_no_echo(self.sensors, straight=True))
+            blocker = path_obstacle(self.sensors.get('obstacles', []), sensors=self.sensors) if sensors.get('vision_ready') else None
+            sensors['camera_path_obstacle'] = (blocker.label or 'Obstacle') if blocker else None
+            sensors['sonar_stop_reason'] = sonar_stop_reason(sensors.get('sonar_cm'))
+            sensors['clear_no_echo_for_start']=bool(fresh_no_echo(self.sensors))
             return dict(sighting_status=self.sighting_status,test_result=self.test_result,pump_requested=self.pump_requested,obstacle_avoidance=self.auto.require_obstacles,manual_feedback=self.manual_feedback,open_loop_auto=self.open_loop_auto,imu_only_auto=self.imu_only_auto,manual_without_sonar=self.manual_without_sonar,demo=self.io.demo,mode=self.mode,owner=self.owner,search=self.auto.snapshot(),sensors=sensors)
     def close(self):
         with self.lock:

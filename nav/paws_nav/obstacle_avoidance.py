@@ -39,9 +39,12 @@ class Obstacle:
     right_deg: float
     closeness: float
     label: str = ""
+    confidence: float | None = None
+    box: tuple | None = None
+    fully_visible: bool = False
 
 
-def bbox_to_obstacle(x1, y1, x2, y2, image_w, image_h, hfov_deg, label=""):
+def bbox_to_obstacle(x1, y1, x2, y2, image_w, image_h, hfov_deg, label="", confidence=None):
     """Convert a pixel bounding box into an `Obstacle`.
 
     Args:
@@ -55,7 +58,8 @@ def bbox_to_obstacle(x1, y1, x2, y2, image_w, image_h, hfov_deg, label=""):
     left_deg = math.degrees(math.atan2(x1 - centre_x, focal_px))
     right_deg = math.degrees(math.atan2(x2 - centre_x, focal_px))
     closeness = min(max(y2 / image_h, 0.0), 1.0)
-    return Obstacle(left_deg, right_deg, closeness, label)
+    fully_visible = 5 < x1 < x2 < image_w - 5 and 5 < y1 < y2 < image_h - 5
+    return Obstacle(left_deg, right_deg, closeness, label, confidence, (x1, y1, x2, y2), fully_visible)
 
 
 @dataclass
