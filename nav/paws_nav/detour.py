@@ -40,7 +40,12 @@ class DetourSettings:
     out_heading_deg: float = 45.  # heading held while moving sideways, away from the line
     clearance_m: float = .6  # sideways offset that clears the obstacle (half obstacle + half rover + margin)
     obstacle_depth_m: float = .6  # assumed front-to-back size of the obstacle
-    pass_margin_m: float = .6  # extra distance beyond the obstacle before turning back (rover length etc.)
+    pass_margin_m: float = .3  # extra distance beyond the obstacle before turning back (was 0.6: too long a stay out)
+    rejoin_gain_deg_per_m: float = 60.  # rejoin: aim this many degrees back toward the line per metre of offset...
+    rejoin_max_deg: float = 25.  # ...but never steeper than this, so the rover eases onto the line, not across it
+    rejoin_lead_m: float = .3  # aim using where the rover will be this far ahead along its heading (steering lag)
+    rejoin_tol_m: float = .1  # "back on the line": within this offset...
+    rejoin_yaw_deg: float = 4.  # ...and pointing within this many degrees of the original heading
     line_tol_m: float = .15  # close enough to the line to resume following it
     finish_tol_m: float = .3  # at the end of the route the rover must be within this of the line
     swerve_max_m: float = 3.  # give up if this far along without gaining the clearance
@@ -50,9 +55,9 @@ class DetourSettings:
     max_offset_m: float = 1.5  # stop if this far sideways of the original line (a normal detour peaks near 0.9 m)
     return_check_m: float = 1.0  # after this much driving in the pass phase the rover must be nearly straight again
     return_yaw_deg: float = 20.  # ... within this many degrees of the original heading
-    rejoin_check_m: float = 1.5  # after this much driving in the rejoin phase it must have come back toward the line
+    rejoin_check_m: float = 2.0  # after this much driving in the rejoin phase it must have come back toward the line
     rejoin_gain_m: float = .2  # ... by at least this much
-    blind_s: float = 1.  # stop if the sonar has no echo this long while still angled off the line in the pass phase
+    blind_s: float = 2.  # stop if the sonar has no echo this long while still angled off the line in the pass phase
     blind_yaw_deg: float = 20.  # "angled": a wall seen at this angle bounces the sonar pulse away, so no echo is not "clear"
 
     def validate(self):
@@ -66,6 +71,9 @@ class DetourSettings:
             raise ValueError('force_side must be -1 (left), 0 (automatic) or +1 (right)')
         if not self.clearance_m < self.max_offset_m <= 5:
             raise ValueError('Need clearance_m < max_offset_m <= 5 m')
+        if not (0 < self.rejoin_gain_deg_per_m <= 200 and 5 <= self.rejoin_max_deg <= 45
+                and 0 < self.rejoin_tol_m <= .3 and 1 <= self.rejoin_yaw_deg <= 15):
+            raise ValueError('Bad rejoin settings')
         if not (.3 <= self.return_check_m <= 3 and 5 <= self.return_yaw_deg <= 45 and .5 <= self.rejoin_check_m <= 5
                 and 0 < self.rejoin_gain_m < 1 and .2 <= self.blind_s <= 10 and 5 <= self.blind_yaw_deg <= 45):
             raise ValueError('Bad return/rejoin/blind check settings')
@@ -233,14 +241,17 @@ class DetourCourse:
             else:
                 return None, self.steer(0.), PHASE_TEXT[PASS]
         if self.phase == REJOIN:
-            if abs(self.x) <= s.line_tol_m and abs(self.yaw) <= 10:
+            if abs(self.x) <= s.rejoin_tol_m and abs(self.yaw) <= s.rejoin_yaw_deg:
                 self.set_phase(FOLLOW, elapsed, 'back on the original line')
             elif (self.phase_distance >= s.rejoin_check_m
                   and abs(self.x) > max(self.rejoin_x0 - s.rejoin_gain_m, s.line_tol_m)):
                 return (f'Stopped: not rejoining the line (still {self.x:+.2f} m off after '
                         f'{self.phase_distance:.1f} m of rejoin)'), 0., PHASE_TEXT[REJOIN]
             else:
-                target = max(-s.out_heading_deg, min(s.out_heading_deg, math.degrees(math.atan2(-self.x, 1.))))
+                # Aim back toward the line in proportion to the offset, capped: the angle shrinks to nothing as
+                # the rover reaches the line, so it arrives pointing along it instead of cutting across.
+                predicted_x = self.x + s.rejoin_lead_m * math.sin(math.radians(self.yaw))
+                target = max(-s.rejoin_max_deg, min(s.rejoin_max_deg, -s.rejoin_gain_deg_per_m * predicted_x))
                 return None, self.steer(target), PHASE_TEXT[REJOIN]
         # follow the original line (heading 0), nudging back if it has drifted off
         target = 0. if abs(self.x) <= s.line_tol_m else math.degrees(math.atan2(-self.x, 1.))

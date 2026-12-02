@@ -60,6 +60,7 @@ class DashboardTests:
             return
         fields = dict(sonar_state=sensors.get('sonar_state'), sonar_cm=sensors.get('sonar_cm'),
                       motor=sensors.get('motor'), yaw_deg=sensors.get('yaw_deg'), cmd=list(command), phase=phase,
+                      gyro_dps=sensors.get('gyro_dps'), accel=sensors.get('accel_mps2'), imu_ready=sensors.get('imu_ready'),
                       camera=[[o.label, round(o.left_deg, 1), round(o.right_deg, 1), round(o.closeness, 2)]
                               for o in sensors.get('obstacles', []) or []])
         if self.detour:

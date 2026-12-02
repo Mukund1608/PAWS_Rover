@@ -37,8 +37,11 @@ progress is not affected. A new swerve can only start with a sonar reading.
 2. **Swerve**: turn away (to the side with nothing else in view; otherwise away from the object's centre) to
    a 45 degree heading until it is 0.6 m off the line. Only the 50 cm sonar backstop acts here, because the
    object is beside the rover and the beam can graze it.
-3. **Pass**: straight (heading 0) until 0.6 m of margin beyond the object (object assumed 0.6 m deep).
-4. **Rejoin**: steer back to the line; when within 0.15 m and 10 degrees it is back to **Follow**.
+3. **Pass**: straighten up (heading 0) and drive on until 0.3 m of margin beyond the object (object assumed
+   0.6 m deep). It cannot hand over to the rejoin until it is within 20 degrees of straight.
+4. **Rejoin**: aim back toward the line in proportion to the offset (60 degrees per metre, never steeper than
+   25 degrees), aiming at where the rover will be 0.3 m ahead because the real rover turns about 0.3 s after the
+   command. When within 0.1 m of the line **and** within 4 degrees of the original heading it is back to **Follow**.
 5. At the end of the route: **Passed** if at least one detour happened and the rover is within 0.3 m of the
    line and 15 degrees of the original heading. A route with no obstacle ends "no obstacle was met".
 
@@ -54,11 +57,13 @@ These checks stop the rover early with a message saying which one fired:
 | Stop message | Rule | Settings |
 |---|---|---|
 | `heading not returning` | In the pass phase, after 1.0 m of driving the rover must be within 20 deg of the original heading | `return_check_m`, `return_yaw_deg` |
-| `not rejoining the line` | In the rejoin phase, after 1.5 m of driving it must be at least 0.2 m closer to the line | `rejoin_check_m`, `rejoin_gain_m` |
+| `not rejoining the line` | In the rejoin phase, after 2.0 m of driving it must be at least 0.2 m closer to the line | `rejoin_check_m`, `rejoin_gain_m` |
 | `drifted ... m sideways` | Estimated offset from the line is more than 1.5 m (normal detours peak near 0.9 m) | `max_offset_m` |
-| `sonar blind ... while angled` | In the pass phase, no sonar echo for 1.0 s while more than 20 deg off the line (a wall seen at an angle bounces the pulse away, so "no echo" is not "clear") | `blind_s`, `blind_yaw_deg` |
+| `sonar blind ... while angled` | In the pass phase, no sonar echo for 2.0 s while more than 20 deg off the line (a wall seen at an angle bounces the pulse away, so "no echo" is not "clear") | `blind_s`, `blind_yaw_deg` |
 
-In the simulator, a rover that cannot steer back stops about 1 m past the chair, 1.0-1.3 m sideways.
+In the simulator (which includes the real 0.3 s steering delay), a rover that cannot steer back stops about
+1 m past the chair at 1.1-1.4 m sideways: by the sideways limit in the hallway settings (1.1 m), by
+"heading not returning" with the default limit (1.5 m).
 Cost: a detour that genuinely needs more room, or a return turn that is much weaker than expected (the sim
 stops at about half strength), will stop early. The message says which rule fired, so that limit can be loosened
 in `DetourSettings` (nav/paws_nav/detour.py). No echo while heading straight is normal (nothing within 4 m), so it is not a stop.
@@ -85,6 +90,29 @@ room is too short for a 10 m route in a straight line. Options:
 - Keep the area ahead and 1 m either side of the line clear of chairs and tables, or the 50 cm backstop will stop the run.
 - Keep a hand on STOP. The rover moves at about 0.55 m/s.
 
+## The shape of the detour (changed Dec 2, after the first hallway runs)
+
+Real runs showed the rover stayed in the far lane a bit long, merged back at a steep angle (about 35 degrees, still
+pointing 8-9 degrees off when it declared "back on the line") and finished the route left of the starting line.
+The simulator now includes the real 0.3 s steering delay and reproduces those runs (swerve peak +41 deg, rejoin
+peak -37 deg, hand-over -9 deg, end offset -0.09 m; real: +41, -33 to -36, -7.5 to -9.4, -0.09 to -0.15 estimated).
+Same simulator, 0.5 m swerve (hallway settings), old shape against new:
+
+| | Old | New |
+|---|---|---|
+| Time spent straight in the far lane (pass) | 1.47 m | 1.20 m (most of it is still turning back from 42 deg) |
+| Steepest rejoin angle | -41 deg | -25 deg |
+| Length of the merge | 2.1 m | 3.2 m |
+| Heading when "back on the line" | -9 deg | -4 deg |
+| Furthest across the line | -0.11 m | 0.00 m |
+| Gap to a 0.6 m chair, peak sideways offset | 0.29 m, 0.95 m | 0.29 m, 0.95 m |
+
+It holds up in the simulator across steering delays of 0.15-0.45 s, wheel angles of 20-26 deg, speeds 0.45-0.62 m/s
+and chairs 0.5-0.8 m wide: always passes, never crosses the line by more than 0.07 m, ends within 0.07 m of it.
+A rover that turns 30% less than assumed (14 deg wheel angle) is stopped by the safety checks, not left to wander.
+**This only fixes the shape the course asks for. The real rover finished 0.6-0.9 m left of where the log said it was,
+so the position estimate itself is still unverified: compare the gyro columns with `nav/scripts/compare_runs.py`.**
+
 ## Narrow hallway (8 ft / 2.4 m wide)
 
 With the default settings, a rover started in the middle of an 8 ft hallway touches the wall on its way round
@@ -99,16 +127,18 @@ chair up to 0.8 m wide. The 1.1 m sideways limit stops a rover that is not comin
 The left side is not protected by the limit, so keep the first 2 m of the hallway on the left clear.
 Cost: a 0.5 m swerve leaves less margin around the chair (about 0.2 m for a 0.6 m chair), so a wider chair may be brushed.
 
-Temporary service override on the Pi (it survives an SSH drop, and removing the file undoes it):
+Temporary service override on the Pi (it survives an SSH drop, and removing the file undoes it). systemd applies
+override files in alphabetical order and the last `ExecStart` wins. The Pi already has `zz-rover-speed.conf`, so this
+file is named `zz-zz-hallway.conf` to sort after it (check with `systemctl cat paws-rover.service`):
 
 ```bash
-ssh -t sdp@169.254.174.68 'sudo mkdir -p /etc/systemd/system/paws-rover.service.d && printf "[Service]\nExecStart=\nExecStart=/home/sdp/paws-venv/bin/python /home/sdp/paws-rover/nav/scripts/rover_dashboard.py --hardware --obstacle-avoidance --manual-without-sonar --speed-mps 0.54 --host 0.0.0.0 --port 8082 --avoid-side right --avoid-clearance-m 0.5 --avoid-max-offset-m 1.1\n" | sudo tee /etc/systemd/system/paws-rover.service.d/hallway.conf >/dev/null && sudo systemctl daemon-reload && sudo systemctl restart paws-rover.service'
+ssh -t sdp@169.254.174.68 'sudo mkdir -p /etc/systemd/system/paws-rover.service.d && printf "[Service]\nExecStart=\nExecStart=/home/sdp/paws-venv/bin/python /home/sdp/paws-rover/nav/scripts/rover_dashboard.py --hardware --obstacle-avoidance --manual-without-sonar --speed-mps 0.54 --host 0.0.0.0 --port 8082 --avoid-side right --avoid-clearance-m 0.5 --avoid-max-offset-m 1.1\n" | sudo tee /etc/systemd/system/paws-rover.service.d/zz-zz-hallway.conf >/dev/null && sudo systemctl daemon-reload && sudo systemctl restart paws-rover.service'
 ```
 
 Back to the normal settings:
 
 ```bash
-ssh -t sdp@169.254.174.68 'sudo rm /etc/systemd/system/paws-rover.service.d/hallway.conf && sudo systemctl daemon-reload && sudo systemctl restart paws-rover.service'
+ssh -t sdp@169.254.174.68 'sudo rm /etc/systemd/system/paws-rover.service.d/zz-zz-hallway.conf && sudo systemctl daemon-reload && sudo systemctl restart paws-rover.service'
 ```
 
 ## What is logged

@@ -39,11 +39,13 @@ class Box:
 
 class Sim:
     def __init__(self, boxes, settings=None, wall_y=None, yaw_sign=1, sonar=lambda t: True, speed=.55,
-                 left_steer_scale=1., wall_blind_deg=None):
+                 left_steer_scale=1., wall_blind_deg=None, steer_lag_s=.3):
         self.course = DetourCourse(settings or DetourSettings())
         self.boxes, self.wall_y, self.yaw_sign, self.sonar_on, self.speed = boxes, wall_y, yaw_sign, sonar, speed
         self.left_steer_scale = left_steer_scale  # 0 = the wheels will not steer left at all (broken servo/linkage)
         self.wall_blind_deg = wall_blind_deg  # the wall gives no echo when the beam hits it more than this far off square
+        self.steer_lag_s = steer_lag_s  # the real rover turns about 0.3 s after the command (Dec 2 logs)
+        self.commands = []  # (time, steering) history for the lag
         self.px = self.py = 0.
         self.yaw = 0.
         self.t = 0.
@@ -99,7 +101,9 @@ class Sim:
             if reason:
                 self.result = reason
                 return self
-            self.steer = steering * (self.left_steer_scale if steering < 0 else 1.)
+            self.commands.append((self.t, steering * (self.left_steer_scale if steering < 0 else 1.)))
+            due = [value for stamp, value in self.commands if stamp <= self.t - self.steer_lag_s]
+            self.steer = due[-1] if due else 0.
             delta = math.radians(self.steer / 30. * WHEEL_ANGLE_AT_FULL)
             self.yaw += math.degrees(self.speed * DT / WHEELBASE * math.tan(delta))
             self.px += self.speed * DT * math.sin(math.radians(self.yaw))
@@ -331,3 +335,67 @@ def test_centre_start_in_the_hallway_is_why_the_recipe_exists():
 def test_bad_force_side_is_rejected():
     with pytest.raises(ValueError):
         DetourSettings(force_side=2).validate()
+
+
+# ---- the shape of the detour: short stay out, gentle merge, arrive pointing along the line ----------------------
+
+def phase_rows(sim, name):
+    return [row for row in sim.trace if row[4] == name]
+
+
+def test_the_stay_in_the_far_lane_is_short():
+    sim = Sim([Box(0, 3.0)], wall_y=30.).run()
+    passing = phase_rows(sim, 'Passing obstacle')
+    assert passing[-1][2] - passing[0][2] < 1.4  # was about 1.5 m, and most of that is still turning back to straight
+
+
+def test_the_merge_arrives_pointing_along_the_line_without_crossing_it():
+    for chair_x in (0., .15, -.15):
+        sim = Sim([Box(chair_x, 3.0)], wall_y=30.).run()
+        assert sim.result.startswith('Passed'), sim.result
+        rejoin_end = phase_rows(sim, 'Rejoining original line')[-1][0]
+        handed_over = next(row for row in sim.trace if row[4] == 'Following original line' and row[0] > rejoin_end)
+        assert abs(handed_over[3]) <= 4, handed_over  # pointing within 4 degrees of the original heading
+        after = [row[1] for row in sim.trace if row[0] > rejoin_end]
+        assert abs(handed_over[1]) <= .15 and max(abs(x) for x in after) <= .15, after  # no swing across the line
+
+
+def test_the_merge_never_aims_steeper_than_the_cap():
+    sim = Sim([Box(0, 3.0)], DetourSettings(rejoin_max_deg=25.), wall_y=30.).run()
+    assert min(row[3] for row in phase_rows(sim, 'Rejoining original line')) >= -28  # cap 25 plus a little overshoot of the heading
+
+
+def test_the_shape_holds_up_when_the_rover_turns_slower_or_faster_than_assumed():
+    saved = globals()['WHEEL_ANGLE_AT_FULL']
+    try:
+        for lag in (.15, .3, .45):
+            for wheel_angle in (20., 26.):
+                for speed in (.45, .54, .62):
+                    for width, depth in ((.5, .4), (.8, .8)):
+                        globals()['WHEEL_ANGLE_AT_FULL'] = wheel_angle
+                        settings = DetourSettings(speed_mps=speed, **HALLWAY)
+                        sim = Sim([Box(0, 3.0, width=width, depth=depth)], settings, wall_y=30., steer_lag_s=lag, speed=speed).run()
+                        case = (lag, wheel_angle, speed, width, depth, sim.result)
+                        assert sim.result.startswith('Passed'), case
+                        xs = [row[1] for row in sim.trace]
+                        assert min(xs) > -.2 and abs(sim.px) <= .15 and sim.min_gap > 0, (case, min(xs), sim.px, sim.min_gap)
+    finally:
+        globals()['WHEEL_ANGLE_AT_FULL'] = saved
+
+
+def test_a_rover_that_turns_much_less_than_assumed_is_stopped_not_left_to_wander():
+    saved = globals()['WHEEL_ANGLE_AT_FULL']
+    try:
+        globals()['WHEEL_ANGLE_AT_FULL'] = 8.  # barely steers
+        sim = Sim([Box(0, 3.0)], DetourSettings(**HALLWAY), wall_y=30.).run()
+        assert sim.result.startswith('Stopped:'), sim.result
+        assert max(abs(row[1]) for row in sim.trace) <= 1.2
+    finally:
+        globals()['WHEEL_ANGLE_AT_FULL'] = saved
+
+
+@pytest.mark.parametrize('changes', [dict(rejoin_gain_deg_per_m=0), dict(rejoin_max_deg=2), dict(rejoin_tol_m=0),
+                                     dict(rejoin_yaw_deg=0)])
+def test_bad_rejoin_settings_are_rejected(changes):
+    with pytest.raises(ValueError):
+        DetourSettings(**changes).validate()

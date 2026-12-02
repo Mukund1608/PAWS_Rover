@@ -322,3 +322,16 @@ def test_the_log_is_saved_while_the_test_runs_so_a_crash_keeps_it(tmp_path):
     assert final['result'] == 'Stopped: test' and len(final['samples']) == 3 and final['extra']['max_offset_m'] == .7
     assert len(list(tmp_path.glob('*_avoid.json'))) == 1 and not list(tmp_path.glob('*.tmp'))
     assert (tmp_path / 'SUMMARY.md').read_text().count('| avoid |') == 1  # the summary row is written once, at the end
+
+
+def test_every_logged_sample_keeps_the_gyro_rate_and_acceleration(tmp_path):
+    import json
+    with patch.object(threading.Thread, 'start'):
+        real = Runtime(RoverIO())
+    real.test_log_dir = tmp_path
+    start(real, 'avoid')
+    drive(real, avoid_sensors(real, gyro_dps=[.1, -.2, 12.5], accel_mps2=[.1, .2, 9.8]), cycles=3)
+    real.command(dict(action='stop', owner='test-browser'))
+    record = json.loads(next(tmp_path.glob('*_avoid.json')).read_text())
+    assert record['samples'][0]['gyro_dps'] == [.1, -.2, 12.5]
+    assert record['samples'][0]['accel'] == [.1, .2, 9.8] and record['samples'][0]['imu_ready'] is True
