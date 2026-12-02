@@ -8,8 +8,8 @@ import math
 import time
 from paws_nav.lawnmower import generate_lawnmower_path
 from paws_nav.heading_controller import compute_ackermann_command
-from paws_nav.obstacle_avoidance import AvoidanceCommand,ObstacleAvoider,AvoidanceParams
-from paws_nav.ultrasonic import SonarAvoider,clear_camera_with_no_echo
+from paws_nav.obstacle_avoidance import AvoidanceCommand
+from paws_nav.ultrasonic import SonarAvoider, fresh_no_echo, sonar_stop_reason
 
 def make_plan(radius, *, heading_trial=False):
     if isinstance(radius,bool):raise ValueError('Radius must be a number')
@@ -40,23 +40,26 @@ class AutoSearch:
         self.yaw_origin=sensors['yaw_deg'] if self.require_imu else 0.;self.previous=(0.,0.)
         self.started=self.last_tick=self.progress_at=self.clock();self.best=float('inf')
         self.sonar=SonarAvoider(clock=self.clock)
-        self.vision=ObstacleAvoider(AvoidanceParams(cruise_throttle=.12),clock=self.clock)
         self.heading_hold_since=None;self.active=True;self.target_yaw=None;self.reason='Searching';self.dog_hits=0;self.cat_hits=0;self.sighting=None;self.last_frame=None
-    def check(self,s,*,starting=True):
+    def check(self,s):
         if not s.get('connected'):raise ValueError('ESP32 is not connected')
         if self.require_imu and (not s.get('imu_ready') or not isinstance(s.get('yaw_deg'),(int,float)) or not math.isfinite(s['yaw_deg'])):
             raise ValueError('Keep rover still until BMI270 calibration completes')
         if not self.require_obstacles:return
         d=s.get('sonar_cm')
-        if not (s.get('sonar_state') == 'no_echo' and (not starting or clear_camera_with_no_echo(s, straight=True))) and (not isinstance(d,(int,float)) or not math.isfinite(d) or not 40<=d<=400):
-            if s.get('sonar_state') == 'no_echo':
-                raise ValueError('No sonar echo and camera path is not clear')
-            raise ValueError('Front sonar is unavailable or an obstacle is too close')
-        if not s.get('vision_ready'):raise ValueError('Fresh camera obstacle detection required')
+        reason = sonar_stop_reason(d)
+        if reason:
+            raise ValueError(reason)
+        if fresh_no_echo(s):
+            return
+        if not isinstance(d, (int, float)) or not 2 <= d <= 400:
+            raise ValueError('Front sonar data unavailable')
+        if not s.get('vision_ready'):
+            raise ValueError('Fresh camera data required for pet detection')
     def step(self,sensors):
         if not self.active:return 0.,0.
         try:
-            self.check(sensors, starting=False)
+            self.check(sensors)
             now=self.clock();dt=now-self.last_tick;self.last_tick=now
             if not 0<=dt<=.5 or now-self.started>(15 if self.heading_trial else 3600):raise ValueError('Control timing or mission time limit')
             travel=self.speed*self.previous[0]/.12*dt if self.previous[0] >= .12 else 0.
@@ -93,11 +96,7 @@ class AutoSearch:
             throttle,steer=compute_ackermann_command(self.yaw,bearing,base_throttle=.12,kp=4,max_steering_deg=30)
             cmd=AvoidanceCommand(throttle,steer,'CLEAR','Following estimated route without heading feedback' if not self.require_imu else 'Following lawnmower route with IMU heading correction')
             if self.require_obstacles:
-                camera=self.vision.update(sensors.get('obstacles',[]))
-                if camera.state == 'AVOIDING' and camera.throttle < .12:
-                    return self.stop('Camera obstacle requires a maneuver below the calibrated drive speed')
-                if camera.state!='CLEAR':cmd=camera
-                cmd=self.sonar.update(cmd,sensors['sonar_cm'],clear_no_echo=clear_camera_with_no_echo(sensors, straight=True, steering_deg=cmd.steering_deg))
+                cmd = self.sonar.update(cmd, sensors['sonar_cm'], clear_no_echo=fresh_no_echo(sensors))
             self.avoidance=cmd.state;self.reason=cmd.reason
             if cmd.state=='STOP':return self.stop(cmd.reason)
             if self.heading_trial:

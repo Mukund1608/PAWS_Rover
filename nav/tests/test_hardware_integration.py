@@ -96,7 +96,7 @@ def test_close_sonar_stops_instead_of_commanding_a_stalled_turn():
     nav.start(5, s)
     s['sonar_cm'] = 70
     assert nav.step(s) == (0, 0)
-    assert 'within 90 cm' in nav.reason
+    assert 'within 120 cm' in nav.reason
 
 
 def test_close_sonar_stop_latches():
@@ -106,15 +106,16 @@ def test_close_sonar_stop_latches():
     assert avoid.update(command, 200).state == 'STOP'
 
 
-def test_no_echo_checks_corridor_in_direction_of_turn():
+def test_auto_turn_continues_with_camera_obstacle_and_far_sonar():
     nav = AutoSearch()
-    s = sensors(sonar_state='no_echo')
-    s.update(sonar_cm=None, obstacles=[Obstacle(25, 31, .5, 'suitcase')])
+    s = sensors(sonar_state='range')
+    s.update(sonar_cm=386.5, obstacles=[Obstacle(25, 31, .75, 'suitcase')])
     nav.start(5, s)
-    nav.plan['points'] = [[0, 3]]
-    assert nav.step(s) == (.12, 0)
     nav.plan['points'] = [[3, 0]]
+    assert nav.step(s) == (.12, 30)
+    s['sonar_cm'] = 120
     assert nav.step(s) == (0, 0)
+    assert 'within 120 cm' in nav.reason
 
 
 def test_dog_requires_distinct_frames():
@@ -308,7 +309,7 @@ def test_estimated_heading_avoidance_requires_camera_and_sonar():
     from auto_io import DemoIO
     with patch.object(threading.Thread, 'start'):
         r=Runtime(DemoIO(),open_loop_auto=True,obstacle_avoidance=True)
-    s=dict(connected=True,imu_ready=False,sonar_cm=100,vision_ready=True)
+    s=dict(connected=True,imu_ready=False,sonar_cm=121,vision_ready=True)
     r.auto.check(s)
     assert r.snapshot()['obstacle_avoidance'] is True
     with pytest.raises(ValueError,match='camera'):
@@ -331,12 +332,61 @@ def test_no_echo_command_requires_permission_and_fresh_telemetry(link, message):
     assert obj.send_command(.15, 0, allow_no_echo=True) == (0, 0)
 
 
-def test_auto_search_allows_no_echo_until_camera_clearance_is_lost():
+def test_auto_search_allows_no_echo_until_sonar_updates_are_lost():
     nav = AutoSearch()
     data = sensors(sonar_state='no_echo')
     data['sonar_cm'] = None
     nav.start(5, data)
     assert nav.step(data)[0] == .12
     data['vision_ready'] = False
+    data['obstacles'] = [Obstacle(-4, 4, .9, 'chair')]
+    assert nav.step(data)[0] == .12
+    data['sonar_state'] = 'unavailable'
     assert nav.step(data) == (0, 0)
     assert not nav.active
+
+
+def test_sonar_history_counts_messages_and_resets_on_no_echo(link):
+    obj, now = link
+    for distance in (134, 99, 134):
+        obj._handle_line(f'SONAR,{distance}')
+        now[0] += .1
+    assert obj.status()['recent_sonar_ranges'] == (134, 99, 134)
+    assert obj.status()['recent_sonar_ranges'] == (134, 99, 134)
+    obj._handle_line('SONAR,NO_RANGE')
+    obj._handle_line('SONAR,134')
+    assert obj.status()['recent_sonar_ranges'] == (134,)
+    now[0] += .4
+    assert obj.status()['recent_sonar_ranges'] == ()
+
+
+def test_camera_clearance_replays_chair_measurements():
+    from paws_nav.obstacle_avoidance import bbox_to_obstacle
+    from paws_nav.ultrasonic import path_obstacle
+
+    def chair(box):
+        return bbox_to_obstacle(*box, 1280, 720, 66, label='chair')
+
+    far = chair((644, 371, 730, 489))
+    near = chair((383, 4, 1154, 527))
+    middle = chair((411, 123, 788, 605))
+    no_echo = {'sonar_state': 'no_echo'}
+    assert path_obstacle([far], sensors=no_echo) is None
+    assert path_obstacle([near], sensors=no_echo) is None
+    confirmed = {'sonar_state': 'range', 'recent_sonar_ranges': (134, 133, 134)}
+    mixed = {'sonar_state': 'range', 'recent_sonar_ranges': (134, 98, 134)}
+    assert path_obstacle([far], sensors=confirmed) is None
+    assert path_obstacle([far], sensors=mixed) == far
+    assert path_obstacle([far], 25, sensors=confirmed) == far
+    assert path_obstacle([near, middle], sensors=confirmed) == middle
+
+
+def test_autonomous_search_rejects_start_at_120_cm():
+    nav = AutoSearch()
+    s = sensors()
+    s['sonar_cm'] = 120
+    with pytest.raises(ValueError, match='within 120 cm'):
+        nav.start(5, s)
+    s['sonar_cm'] = 121
+    nav.start(5, s)
+    assert nav.active

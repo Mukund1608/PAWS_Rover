@@ -60,9 +60,9 @@ def test_course_finishes_and_stops(runtime, name, seconds):
     assert runtime.test_step(runtime.io.snapshot()) == (0, 0)
     assert runtime.mode == "off" and "complete" in runtime.test_result
 
-def test_detection_pauses_course(runtime):
+def test_pet_detection_pauses_course(runtime):
     start(runtime, "circuit-camera")
-    runtime.io.inject = "camera"
+    runtime.io.inject = "dog"
     runtime.test_tick -= 1
     previous = runtime.test_started
     assert runtime.test_step(runtime.io.snapshot()) == (0, 0)
@@ -76,7 +76,7 @@ def test_sonar_and_reported_motor_stop(runtime):
     sensors["sonar_cm"] = 20
     assert runtime.test_step(sensors) == (0, 0) and runtime.mode == "off"
     start(runtime, "straight")
-    sensors.update(sonar_cm=100, motor=(0, 0))
+    sensors.update(sonar_cm=200, motor=(0, 0))
     runtime.previous_manual_throttle = .15
     for _ in range(5):
         runtime.test_step(sensors)
@@ -148,7 +148,7 @@ def test_sighting_requires_three_fresh_clear_frames_to_rearm(runtime):
 def test_fresh_no_echo_continues_timed_test_until_normal_end(runtime):
     start(runtime, "straight")
     sensors = runtime.io.snapshot()
-    sensors.update(sonar_cm=None, sonar_state="no_echo")
+    sensors.update(sonar_cm=None, sonar_state="no_echo", vision_ready=False)
     runtime.previous_manual_throttle = .15
     assert runtime.test_step(sensors) == (.12, 0)
     runtime.test_started -= 6
@@ -156,23 +156,62 @@ def test_fresh_no_echo_continues_timed_test_until_normal_end(runtime):
     assert "straight run complete" in runtime.test_result
 
 
-@pytest.mark.parametrize("changes", [{"vision_ready": False}, {"sonar_state": "unavailable"}])
-def test_no_echo_exception_requires_clear_camera_and_fresh_telemetry(runtime, changes):
+def test_box_requires_fresh_sonar_telemetry(runtime):
     start(runtime, "box")
     sensors = runtime.io.snapshot()
-    sensors.update(sonar_cm=None, sonar_state="no_echo")
-    sensors.update(changes)
+    sensors.update(sonar_cm=None, sonar_state="unavailable")
     assert runtime.test_step(sensors) == (0, 0)
     assert runtime.mode == "off"
 
-@pytest.mark.parametrize("left,right,throttle", [(26, 33, .12), (-33, -26, .12), (10, 20, 0), (-4, 4, 0)])
-def test_straight_no_echo_checks_camera_corridor(runtime, left, right, throttle):
+def test_straight_continues_with_camera_obstacle_and_far_sonar(runtime):
     from paws_nav.obstacle_avoidance import Obstacle
 
     start(runtime, "straight")
     sensors = runtime.io.snapshot()
-    sensors.update(sonar_cm=None, sonar_state="no_echo", obstacles=[Obstacle(left, right, .75)])
+    sensors.update(sonar_cm=386.5, sonar_state="range", obstacles=[Obstacle(-4, 4, .75, "chair")])
     runtime.previous_manual_throttle = .12
-    assert runtime.test_step(sensors) == (throttle, 0)
-    if not throttle:
-        assert runtime.test_result == "Stopped: camera obstacle in straight path"
+    assert runtime.test_step(sensors) == (.12, 0)
+
+
+@pytest.mark.parametrize('test_name', ['straight', 'box', 'pet', 'avoid', 'circuit', 'circuit-camera'])
+def test_driving_diagnostics_stop_at_120_cm(runtime, test_name):
+    start(runtime, test_name)
+    sensors = runtime.io.snapshot()
+    sensors.update(sonar_cm=120, sonar_state='range', obstacles=[])
+    assert runtime.test_step(sensors) == (0, 0)
+    assert 'within 120 cm' in runtime.test_result
+
+
+def test_obstacle_course_rejoins_after_passing_and_finishes_at_five_metres(runtime):
+    from paws_nav.obstacle_avoidance import Obstacle
+
+    start(runtime, 'avoid')
+    sensors = runtime.io.snapshot()
+    sensors['obstacles'] = [Obstacle(-8, 8, .72, 'chair')]
+    now = runtime.test_tick
+    reason, steering, phase = runtime.obstacle_course_step(sensors, now)
+    assert reason is None and steering != 0 and phase == 'Detouring'
+
+    sensors['obstacles'] = []
+    runtime.test_avoider._hold_until = 0
+    runtime.detour_x = -.5
+    runtime.detour_y = 1.
+    assert runtime.obstacle_course_step(sensors, now) == (None, 0., 'Passing obstacle')
+    runtime.detour_y = 2.
+    reason, steering, phase = runtime.obstacle_course_step(sensors, now)
+    assert reason is None and steering > 0 and phase == 'Rejoining original line'
+
+    runtime.detour_x = -.1
+    runtime.detour_y = 5.
+    reason, steering, phase = runtime.obstacle_course_step(sensors, now)
+    assert reason.startswith('Passed:') and steering == 0.
+
+
+def test_obstacle_course_does_not_pass_if_still_off_line_at_finish(runtime):
+    start(runtime, 'avoid')
+    sensors = runtime.io.snapshot()
+    runtime.detour_x = .5
+    runtime.detour_y = 5.
+    runtime.detour_rejoin_at = 3.
+    reason, *_ = runtime.obstacle_course_step(sensors, runtime.test_tick)
+    assert 'before rejoining' in reason
