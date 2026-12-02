@@ -13,6 +13,7 @@ from urllib.request import urlopen
 NAV=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(NAV))
 from paws_nav.auto_search import AutoSearch, make_plan
+from paws_nav.detour import DetourSettings
 from paws_nav.rover_limits import MAX_STEERING_DEG, MAX_THROTTLE, MIN_FORWARD_SONAR_CM
 from auto_io import DemoIO,HardwareIO
 from battery_telemetry import BatteryTelemetry
@@ -24,9 +25,11 @@ from paws_nav.ultrasonic import fresh_no_echo, path_obstacle, sonar_stop_reason
 MANUAL_REVERSE_LIMIT = 0.20
 
 class Runtime(DashboardTests):
-    def __init__(self,io,*,manual_without_sonar=False,imu_only_auto=False,open_loop_auto=False,obstacle_avoidance=False,battery=None,sightings=None,**calibration):
+    def __init__(self,io,*,manual_without_sonar=False,imu_only_auto=False,open_loop_auto=False,obstacle_avoidance=False,battery=None,sightings=None,avoid_params=None,**calibration):
         self.test_name = None
         self.test_result = "Select a test."
+        self.avoid_params = dict(avoid_params or {})  # route_m, trigger_cm, stop_cm for the avoid test
+        self.test_log_dir = NAV / 'test_runs'  # run records; only real-rover runs are written
         self.battery = battery
         self.sightings = sightings
         self.sighting_status = None
@@ -45,6 +48,7 @@ class Runtime(DashboardTests):
     def stop(self,reason='Operator stopped'):
         if self.mode == "test":
             self.test_result = reason
+            self.end_test_log(reason)
         self.pump_requested=False;self.pump_owner=None
         if hasattr(self.io,'pump'):
             try:self.io.pump(False)
@@ -187,6 +191,7 @@ class Runtime(DashboardTests):
                 with self.lock:
                     if self.mode == "test":
                         self.test_result = "Failed: " + str(e)
+                        self.end_test_log(self.test_result)
                     self.auto.stop(str(e));self.mode='off';self.owner=None
                     self.previous_manual_throttle = 0.0
                     try:self.io.send(0,0)
@@ -274,12 +279,19 @@ def main():
     p.add_argument('--hardware',action='store_true',help='Real Pi/ESP32. Default is simulation with no hardware access.')
     p.add_argument('--port',type=int,default=8082);p.add_argument('--host',default='0.0.0.0')
     p.add_argument('--heading-trial',action='store_true',help='Turn right and hold heading for checking IMU heading correction')
-    p.add_argument('--speed-mps',type=float,default=.3,help='Measured speed at 12%% throttle; default is an estimate')
+    p.add_argument('--speed-mps',type=float,default=.55,help='Measured speed at 12%% throttle (Dec 2 straight test: 100-120 in in 5 s)')
+    p.add_argument('--route-m',type=float,default=10.,help='Avoid test: distance to drive along the original line (default 10 m)')
+    p.add_argument('--avoid-trigger-cm',type=float,default=150.,help='Avoid test: swerve when the sonar reads an object in the path this near (default 150)')
+    p.add_argument('--avoid-stop-cm',type=float,default=60.,help='Avoid test: stop instead of swerving at this sonar range (default 60)')
     p.add_argument('--wheelbase-m',type=float,default=.3);p.add_argument('--wheel-angle-deg',type=float,default=20)
     args=p.parse_args()
+    avoid_params=dict(route_m=args.route_m,trigger_cm=args.avoid_trigger_cm,stop_cm=args.avoid_stop_cm)
+    try:DetourSettings(speed_mps=args.speed_mps,**avoid_params).validate()
+    except ValueError as e:p.error(str(e))
+    print(f"Avoid test: route {args.route_m:.0f} m, swerve at {args.avoid_trigger_cm:.0f} cm, stop at {args.avoid_stop_cm:.0f} cm, speed {args.speed_mps} m/s",flush=True)
     battery = BatteryTelemetry() if args.hardware else None
     sightings = Sightings(Path.home() / '.local/share/paws-rover/sightings.sqlite3') if args.hardware else None
-    runtime=Runtime(HardwareIO() if args.hardware else DemoIO(),manual_without_sonar=args.manual_without_sonar and args.hardware,imu_only_auto=args.imu_only_auto and args.hardware,open_loop_auto=args.open_loop_auto and args.hardware,obstacle_avoidance=args.obstacle_avoidance,speed_mps=args.speed_mps,heading_trial=args.heading_trial,wheelbase_m=args.wheelbase_m,wheel_angle_deg=args.wheel_angle_deg,battery=battery,sightings=sightings)
+    runtime=Runtime(HardwareIO() if args.hardware else DemoIO(),manual_without_sonar=args.manual_without_sonar and args.hardware,imu_only_auto=args.imu_only_auto and args.hardware,open_loop_auto=args.open_loop_auto and args.hardware,obstacle_avoidance=args.obstacle_avoidance,speed_mps=args.speed_mps,avoid_params=avoid_params,heading_trial=args.heading_trial,wheelbase_m=args.wheelbase_m,wheel_angle_deg=args.wheel_angle_deg,battery=battery,sightings=sightings)
     server=ThreadingHTTPServer((args.host,args.port),handler(runtime))
     print(f"PAWS {'HARDWARE — motors require explicit Start' if args.hardware else 'DEMO — no hardware access'} on http://localhost:{args.port}",flush=True)
     try:server.serve_forever()

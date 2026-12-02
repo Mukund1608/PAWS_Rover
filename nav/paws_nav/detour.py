@@ -1,0 +1,224 @@
+"""Drive-around-obstacle course: swerve, pass, rejoin the original line and finish the route.
+
+Who decides what:
+  * SONAR says how far (only straight ahead). It decides WHEN to swerve and when to stop.
+  * CAMERA says what is ahead and which way it sits. It confirms an object is in the path and
+    picks the side to swerve to. It is never used as a distance gauge, and when the sonar loses
+    its echo the camera is NOT used to fill the gap: the course carries on from the gyro heading
+    and the estimated distance driven.
+  * GYRO + estimated speed place the rover on the route (x across the line, y along it).
+
+Phases:  follow -> swerve -> pass -> rejoin -> follow ... until the route length is reached.
+Decisions to start a swerve need: sonar range <= trigger_cm for `confirm_cycles` cycles in a row
+AND a camera object in the rover's path. A sonar-only object (nothing the camera recognises) is
+not swerved around: the course stops at stop_cm. Inside a swerve/pass only the sonar backstop
+acts, because the obstacle is beside the rover and the beam may graze it.
+
+Pure Python (plus the heading controller): no hardware, easy to simulate.
+"""
+import math
+from dataclasses import dataclass
+from typing import Optional
+
+from paws_nav.heading_controller import compute_ackermann_command
+from paws_nav.obstacle_avoidance import AvoidanceParams
+
+FOLLOW, SWERVE, PASS, REJOIN = 'follow', 'swerve', 'pass', 'rejoin'
+PHASE_TEXT = {FOLLOW: 'Following original line', SWERVE: 'Swerving around obstacle',
+              PASS: 'Passing obstacle', REJOIN: 'Rejoining original line'}
+SONAR_MIN_CM, SONAR_MAX_CM = 2., 400.
+
+
+@dataclass
+class DetourSettings:
+    route_m: float = 10.  # distance to drive along the original line
+    speed_mps: float = .55  # measured at 0.12 throttle (100-120 in in 5 s)
+    trigger_cm: float = 150.  # sonar range at which an object in the path starts a swerve
+    stop_cm: float = 60.  # an object this near is too close to swerve around: stop
+    backstop_cm: float = 50.  # inside a swerve/pass, stop only this close (firmware refuses under 40)
+    confirm_cycles: int = 2  # consecutive cycles of "near and in the path" before swerving
+    out_heading_deg: float = 45.  # heading held while moving sideways, away from the line
+    clearance_m: float = .6  # sideways offset that clears the obstacle (half obstacle + half rover + margin)
+    obstacle_depth_m: float = .6  # assumed front-to-back size of the obstacle
+    pass_margin_m: float = .6  # extra distance beyond the obstacle before turning back (rover length etc.)
+    line_tol_m: float = .15  # close enough to the line to resume following it
+    finish_tol_m: float = .3  # at the end of the route the rover must be within this of the line
+    swerve_max_m: float = 3.  # give up if this far along without gaining the clearance
+    timeout_s: Optional[float] = None  # default: twice the route time plus 8 s
+
+    def validate(self):
+        if not 3 <= self.route_m <= 30:
+            raise ValueError('Route length must be 3-30 m')
+        if not .1 <= self.speed_mps <= 1.5:
+            raise ValueError('Speed must be 0.1-1.5 m/s')
+        if not SONAR_MIN_CM < self.backstop_cm <= self.stop_cm < self.trigger_cm <= SONAR_MAX_CM:
+            raise ValueError('Need backstop_cm <= stop_cm < trigger_cm <= 400')
+        return self
+
+    @property
+    def timeout(self):
+        return self.timeout_s if self.timeout_s else 2 * self.route_m / self.speed_mps + 8
+
+
+def wrap_deg(angle):
+    return (angle + 180.) % 360. - 180.
+
+
+class DetourCourse:
+    def __init__(self, settings=None):
+        self.s = (settings or DetourSettings()).validate()
+        self.corridor = AvoidanceParams().corridor_half_width_deg + AvoidanceParams().safety_margin_deg
+        self.origin = None
+        self.x = self.y = self.yaw = 0.
+        self.phase = FOLLOW
+        self.side = 0  # +1 swerving to the right, -1 to the left
+        self.obstacle_y = 0.
+        self.pass_until_y = 0.
+        self.phase_distance = 0.  # path length driven in this phase (not y: y can go backwards)
+        self.detours = 0
+        self.max_offset = 0.
+        self.near_count = 0
+        self.sonar_lost = False
+        self.events = []
+        self.last_range_cm = None
+
+    # ---- helpers -------------------------------------------------------------------
+    def event(self, elapsed, text):
+        self.events.append((round(elapsed, 2), text))
+
+    def in_path(self, obstacle):
+        return obstacle.left_deg <= self.corridor and obstacle.right_deg >= -self.corridor
+
+    @staticmethod
+    def sonar_range(sensors):
+        """Sonar range in cm, or None when there is no echo / no usable reading."""
+        if sensors.get('sonar_state') == 'no_echo':
+            return None
+        distance = sensors.get('sonar_cm')
+        if isinstance(distance, bool) or not isinstance(distance, (int, float)) or not math.isfinite(distance):
+            return None
+        return float(distance) if SONAR_MIN_CM <= distance <= SONAR_MAX_CM else None
+
+    def choose_side(self, obstacles):
+        """+1 swerve right / -1 left: away from the obstacle, and not into another one in view."""
+        ahead = [o for o in obstacles if self.in_path(o)]
+        centre = sum((o.left_deg + o.right_deg) / 2 for o in ahead) / len(ahead) if ahead else 0.
+
+        def blocked(side):
+            lo, hi = sorted((side * 8., side * 50.))
+            return sum(1 for o in obstacles if not self.in_path(o) and o.left_deg <= hi and o.right_deg >= lo)
+
+        preferred = 1 if centre <= 0 else -1
+        return preferred if blocked(preferred) <= blocked(-preferred) else -preferred
+
+    def steer(self, target_deg):
+        return compute_ackermann_command(self.yaw, target_deg, base_throttle=0., kp=4, max_steering_deg=30)[1]
+
+    def set_phase(self, phase, elapsed, why=''):
+        self.event(elapsed, f'{phase}{": " + why if why else ""} (x {self.x:+.2f} m, y {self.y:.2f} m, yaw {self.yaw:+.0f} deg)')
+        self.phase = phase
+        self.phase_distance = 0.
+
+    def snapshot(self):
+        return dict(phase=self.phase, x=round(self.x, 3), y=round(self.y, 3), yaw=round(self.yaw, 1),
+                    side=self.side, near_count=self.near_count, sonar_lost=self.sonar_lost,
+                    sonar_range_cm=self.last_range_cm, detours=self.detours)
+
+    # ---- the step --------------------------------------------------------------------
+    def step(self, sensors, elapsed, dt, moving):
+        """One control cycle. Returns (reason, steering_deg, phase_text); reason None = carry on."""
+        s = self.s
+        heading = sensors.get('yaw_deg')
+        if not sensors.get('imu_ready') or not isinstance(heading, (int, float)) or not math.isfinite(heading):
+            return 'Stopped: fresh gyro heading required', 0., ''
+        if not sensors.get('vision_ready'):
+            return 'Stopped: fresh camera required for detour test', 0., ''
+        if not 0 <= dt <= .5:
+            return 'Stopped: obstacle course control timing gap', 0., ''
+        if elapsed >= s.timeout:
+            return f'Ended: course timed out at {self.y:.1f} of {s.route_m:.0f} m (estimated)', 0., ''
+        if self.origin is None:
+            self.origin = heading
+        self.yaw = wrap_deg(heading - self.origin)
+        if moving:
+            travel = s.speed_mps * dt
+            self.phase_distance += travel
+            self.x += travel * math.sin(math.radians(self.yaw))
+            self.y += travel * math.cos(math.radians(self.yaw))
+        self.max_offset = max(self.max_offset, abs(self.x))
+
+        if self.y >= s.route_m:
+            return self.finish(elapsed)
+
+        range_cm = self.sonar_range(sensors)
+        self.last_range_cm = range_cm
+        obstacles = sensors.get('obstacles', []) or []
+        ahead = [o for o in obstacles if self.in_path(o)]
+
+        # Sonar lost: log it, and do NOT lean on the camera for distance.
+        if range_cm is None and not self.sonar_lost:
+            self.sonar_lost = True
+            self.event(elapsed, 'sonar has no echo: camera objects are ignored, route continues on gyro heading')
+        elif range_cm is not None and self.sonar_lost:
+            self.sonar_lost = False
+            self.event(elapsed, f'sonar echo back at {range_cm:.0f} cm')
+
+        if self.phase in (SWERVE, PASS):
+            if range_cm is not None and range_cm <= s.backstop_cm:
+                return f'Stopped: sonar {range_cm:.0f} cm during the detour', 0., PHASE_TEXT[self.phase]
+        else:
+            if range_cm is not None and range_cm <= s.stop_cm:
+                what = ahead[0].label if ahead and ahead[0].label else 'object'
+                return (f'Stopped: {what} {range_cm:.0f} cm ahead, too close to swerve around (sonar)'), 0., PHASE_TEXT[self.phase]
+            if range_cm is not None and range_cm <= s.trigger_cm and ahead:
+                self.near_count += 1
+                if self.near_count >= s.confirm_cycles:
+                    self.start_swerve(obstacles, ahead, range_cm, elapsed)
+            else:
+                self.near_count = 0
+
+        if self.phase == SWERVE:
+            travelled = self.phase_distance
+            if self.side * self.x >= s.clearance_m:
+                self.pass_until_y = self.obstacle_y + s.obstacle_depth_m + s.pass_margin_m
+                self.set_phase(PASS, elapsed, f'cleared by {abs(self.x):.2f} m, passing until y {self.pass_until_y:.1f} m')
+            elif travelled >= 1. and self.side * self.yaw < 5.:
+                return ('Stopped: heading did not follow the steering (check the gyro yaw sign or the steering '
+                        'direction)'), 0., PHASE_TEXT[SWERVE]
+            elif travelled >= s.swerve_max_m:
+                return f'Stopped: detour did not clear the obstacle within {s.swerve_max_m:.0f} m', 0., PHASE_TEXT[SWERVE]
+            else:
+                return None, self.steer(self.side * s.out_heading_deg), PHASE_TEXT[SWERVE]
+        if self.phase == PASS:
+            if self.y >= self.pass_until_y:
+                self.set_phase(REJOIN, elapsed, 'past the obstacle, steering back to the line')
+            else:
+                return None, self.steer(0.), PHASE_TEXT[PASS]
+        if self.phase == REJOIN:
+            if abs(self.x) <= s.line_tol_m and abs(self.yaw) <= 10:
+                self.set_phase(FOLLOW, elapsed, 'back on the original line')
+            else:
+                target = max(-s.out_heading_deg, min(s.out_heading_deg, math.degrees(math.atan2(-self.x, 1.))))
+                return None, self.steer(target), PHASE_TEXT[REJOIN]
+        # follow the original line (heading 0), nudging back if it has drifted off
+        target = 0. if abs(self.x) <= s.line_tol_m else math.degrees(math.atan2(-self.x, 1.))
+        return None, self.steer(target), PHASE_TEXT[FOLLOW]
+
+    def start_swerve(self, obstacles, ahead, range_cm, elapsed):
+        self.side = self.choose_side(obstacles)
+        self.obstacle_y = self.y + range_cm / 100.
+        self.detours += 1
+        self.near_count = 0
+        label = ahead[0].label or 'object'
+        self.set_phase(SWERVE, elapsed, f'{label} at {range_cm:.0f} cm by sonar, swerving '
+                       f'{"right" if self.side > 0 else "left"}')
+
+    def finish(self, elapsed):
+        s = self.s
+        if self.detours == 0:
+            return (f'Ended: {s.route_m:.0f} m route finished but no obstacle was met, so no detour was tested'), 0., ''
+        if self.phase != FOLLOW or abs(self.x) > s.finish_tol_m or abs(self.yaw) > 15:
+            return (f'Ended: {s.route_m:.0f} m reached before rejoining the original line '
+                    f'(off by {self.x:+.2f} m, phase {self.phase})'), 0., ''
+        return (f'Passed: detoured around {self.detours} obstacle(s), rejoined the line and finished '
+                f'{s.route_m:.0f} m (estimated), off by {self.x:+.2f} m'), 0., ''

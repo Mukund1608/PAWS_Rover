@@ -5,7 +5,7 @@ Open Rover tests on the dashboard, select a test and press Start test. STOP ROVE
 - Preflight checks the link, front sonar, camera, and steering feedback at zero throttle.
 - Drive straight ramps to 15% throttle and ends after five seconds. Measure distance and drift on the floor.
 - Pet stop drives for up to ten seconds and stops on dog or cat detection.
-- Obstacle avoidance runs for up to ten seconds and reports when the path clears after steering around an obstacle.
+- Obstacle avoidance drives a route (10 m by default), swerves around obstacles on a sonar-plus-camera trigger, rejoins the line and finishes the route. See [AVOID_TEST.md](AVOID_TEST.md). Runs are logged to `nav/test_runs/`.
 
 Use demo mode to exercise the dashboard before running the tests on the rover. Camera status identifies AI HAT+ or CPU fallback on hardware.
 

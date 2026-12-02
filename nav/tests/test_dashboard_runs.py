@@ -173,7 +173,7 @@ def test_straight_continues_with_camera_obstacle_and_far_sonar(runtime):
     assert runtime.test_step(sensors) == (.12, 0)
 
 
-@pytest.mark.parametrize('test_name', ['straight', 'box', 'pet', 'avoid', 'circuit', 'circuit-camera'])
+@pytest.mark.parametrize('test_name', ['straight', 'box', 'pet', 'circuit', 'circuit-camera'])  # avoid: see below
 def test_driving_diagnostics_stop_at_120_cm(runtime, test_name):
     start(runtime, test_name)
     sensors = runtime.io.snapshot()
@@ -182,36 +182,119 @@ def test_driving_diagnostics_stop_at_120_cm(runtime, test_name):
     assert 'within 120 cm' in runtime.test_result
 
 
-def test_obstacle_course_rejoins_after_passing_and_finishes_at_five_metres(runtime):
+# ---- the avoid test: sonar decides when to swerve, the camera confirms and picks the side ----
+
+def avoid_sensors(runtime, sonar_cm=300., obstacles=(), **extra):
     from paws_nav.obstacle_avoidance import Obstacle
-
-    start(runtime, 'avoid')
     sensors = runtime.io.snapshot()
-    sensors['obstacles'] = [Obstacle(-8, 8, .72, 'chair')]
-    now = runtime.test_tick
-    reason, steering, phase = runtime.obstacle_course_step(sensors, now)
-    assert reason is None and steering != 0 and phase == 'Detouring'
-
-    sensors['obstacles'] = []
-    runtime.test_avoider._hold_until = 0
-    runtime.detour_x = -.5
-    runtime.detour_y = 1.
-    assert runtime.obstacle_course_step(sensors, now) == (None, 0., 'Passing obstacle')
-    runtime.detour_y = 2.
-    reason, steering, phase = runtime.obstacle_course_step(sensors, now)
-    assert reason is None and steering > 0 and phase == 'Rejoining original line'
-
-    runtime.detour_x = -.1
-    runtime.detour_y = 5.
-    reason, steering, phase = runtime.obstacle_course_step(sensors, now)
-    assert reason.startswith('Passed:') and steering == 0.
+    sensors.update(sonar_cm=sonar_cm, sonar_state='range' if sonar_cm is not None else 'no_echo',
+                   obstacles=[Obstacle(*o) if not isinstance(o, Obstacle) else o for o in obstacles],
+                   imu_ready=True, yaw_deg=100., motor=(.12, 0))
+    sensors.update(extra)
+    return sensors
 
 
-def test_obstacle_course_does_not_pass_if_still_off_line_at_finish(runtime):
+def drive(runtime, sensors, cycles=1):
+    out = None
+    for _ in range(cycles):
+        runtime.test_tick = runtime.test_tick - .1  # one 100 ms control cycle
+        out = runtime.test_step(sensors)
+    return out
+
+
+def test_avoid_is_not_stopped_by_the_120_cm_rule(runtime):
     start(runtime, 'avoid')
-    sensors = runtime.io.snapshot()
-    runtime.detour_x = .5
-    runtime.detour_y = 5.
-    runtime.detour_rejoin_at = 3.
-    reason, *_ = runtime.obstacle_course_step(sensors, runtime.test_tick)
-    assert 'before rejoining' in reason
+    out = drive(runtime, avoid_sensors(runtime, sonar_cm=100.))  # nothing the camera sees: no swerve, no stop
+    assert out[0] > 0 and runtime.mode == 'test'
+
+
+def test_avoid_swerves_when_sonar_says_near_and_camera_confirms(runtime):
+    start(runtime, 'avoid')
+    sensors = avoid_sensors(runtime, sonar_cm=140., obstacles=[(-5, 5, .3, 'chair')])
+    out = drive(runtime, sensors, cycles=3)
+    assert out[0] > 0 and out[1] != 0 and runtime.mode == 'test'
+    assert runtime.detour.phase == 'swerve'
+    assert 'Swerving' in runtime.test_result
+
+
+def test_avoid_ignores_a_far_chair_even_if_the_camera_thinks_it_is_close(runtime):
+    start(runtime, 'avoid')
+    sensors = avoid_sensors(runtime, sonar_cm=None, obstacles=[(-5, 5, .95, 'chair')])  # no echo at all
+    out = drive(runtime, sensors, cycles=5)
+    assert out == (.12, 0) or (out[0] > 0 and abs(out[1]) < 5)
+    assert runtime.detour.detours == 0 and runtime.mode == 'test'
+
+
+def test_avoid_stops_when_too_close_to_swerve(runtime):
+    start(runtime, 'avoid')
+    out = drive(runtime, avoid_sensors(runtime, sonar_cm=55., obstacles=[(-5, 5, .5, 'chair')]))
+    assert out == (0, 0) and runtime.mode == 'off'
+    assert 'too close to swerve' in runtime.test_result
+
+
+def test_avoid_needs_a_fresh_gyro_and_camera(runtime):
+    start(runtime, 'avoid')
+    assert drive(runtime, avoid_sensors(runtime, imu_ready=False)) == (0, 0)
+    assert 'gyro' in runtime.test_result
+    start(runtime, 'avoid')
+    assert drive(runtime, avoid_sensors(runtime, vision_ready=False)) == (0, 0)
+
+
+def test_avoid_settings_come_from_the_command_line_values(runtime):
+    runtime.avoid_params = dict(route_m=6., trigger_cm=120., stop_cm=70.)
+    start(runtime, 'avoid')
+    assert (runtime.detour.s.route_m, runtime.detour.s.trigger_cm, runtime.detour.s.stop_cm) == (6., 120., 70.)
+    runtime.command(dict(action='stop', owner='test-browser'))
+    runtime.avoid_params = dict(route_m=1.)
+    with pytest.raises(ValueError):
+        start(runtime, 'avoid')
+
+
+# ---- run logs ------------------------------------------------------------------------------
+
+class RoverIO(DemoIO):
+    demo = False  # behaves like the real rover for logging purposes
+
+
+def test_demo_runs_are_not_logged_but_rover_runs_are(tmp_path):
+    import json
+    with patch.object(threading.Thread, 'start'):
+        sim = Runtime(DemoIO())
+        real = Runtime(RoverIO())
+    sim.test_log_dir = real.test_log_dir = tmp_path
+    start(sim, 'straight')
+    assert sim.run_log is None
+    start(real, 'avoid')
+    sensors = avoid_sensors(real, sonar_cm=140., obstacles=[(-5, 5, .3, 'chair')])
+    drive(real, sensors, cycles=4)
+    drive(real, avoid_sensors(real, sonar_cm=45., obstacles=[(-5, 5, .3, 'chair')]))  # inside the 50 cm backstop: ends the run
+    records = list(tmp_path.glob('*_avoid.json'))
+    assert len(records) == 1
+    record = json.loads(records[0].read_text())
+    assert record['result'].startswith('Stopped:') and len(record['samples']) >= 5
+    assert record['settings']['trigger_cm'] == 150 and record['extra']['max_offset_m'] >= 0
+    assert any('swerv' in text for _, text in record['events'])
+    assert record['samples'][0]['sonar_cm'] == 140. and 'phase' in record['samples'][0]
+    summary = (tmp_path / 'SUMMARY.md').read_text()
+    assert summary.count('| avoid |') == 1 and summary.startswith('| Run |')
+
+
+def test_operator_stop_also_saves_the_log(tmp_path):
+    with patch.object(threading.Thread, 'start'):
+        real = Runtime(RoverIO())
+    real.test_log_dir = tmp_path
+    start(real, 'avoid')
+    drive(real, avoid_sensors(real))
+    real.command(dict(action='stop', owner='test-browser'))
+    assert len(list(tmp_path.glob('*_avoid.json'))) == 1
+    real.command(dict(action='stop', owner='test-browser'))  # a second stop does not write a second record
+    assert len(list(tmp_path.glob('*_avoid.json'))) == 1
+
+
+def test_a_log_that_cannot_be_written_does_not_stop_the_test(tmp_path):
+    from run_logger import RunLogger
+    blocker = tmp_path / 'file'
+    blocker.write_text('x')
+    log = RunLogger(blocker / 'sub', 'avoid')
+    log.sample(0., sonar_cm=100.)
+    assert log.finish('Stopped: test') is None

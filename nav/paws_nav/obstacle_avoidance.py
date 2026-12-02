@@ -19,6 +19,8 @@ calibration, but the thresholds in `AvoidanceParams` depend on how the
 camera is mounted and have to be tuned on the real rover.
 """
 
+from __future__ import annotations
+
 import math
 import time
 from dataclasses import dataclass
