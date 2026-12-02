@@ -70,6 +70,9 @@ in `DetourSettings` (nav/paws_nav/detour.py). No echo while heading straight is 
 | `--route-m` | 10 | Distance along the original line |
 | `--avoid-trigger-cm` | 150 | Sonar range that starts a swerve |
 | `--avoid-stop-cm` | 60 | Sonar range that stops instead of swerving |
+| `--avoid-side` | auto | `auto` = camera picks the side; `left` / `right` forces it |
+| `--avoid-clearance-m` | 0.6 | Sideways distance of the swerve (0.5 for the hallway) |
+| `--avoid-max-offset-m` | 1.5 | Stop if this far sideways of the line (1.1 for the hallway) |
 | `--speed-mps` | 0.55 | Speed at 0.12 throttle (also used by the lawnmower's dead reckoning) |
 
 Start-up prints the values in use. Bad values stop the dashboard with a message.
@@ -81,6 +84,32 @@ room is too short for a 10 m route in a straight line. Options:
 - Run along the **diagonal** (about 8.5 m) with `--route-m 7`, the object about 2.5-3 m from the start.
 - Keep the area ahead and 1 m either side of the line clear of chairs and tables, or the 50 cm backstop will stop the run.
 - Keep a hand on STOP. The rover moves at about 0.55 m/s.
+
+## Narrow hallway (8 ft / 2.4 m wide)
+
+With the default settings, a rover started in the middle of an 8 ft hallway touches the wall on its way round
+the chair (simulated: the gap to the wall goes to about 0). The hallway recipe:
+
+1. Start the rover about **0.8 m (31 in) from the left wall**, pointing down the hallway.
+2. Put the chair on the line, 2.5-3 m ahead. It is forced to swerve **right**, toward the open side.
+3. Run the dashboard with `--avoid-side right --avoid-clearance-m 0.5 --avoid-max-offset-m 1.1`.
+
+Simulated gap to each wall stays above 0.4 m (weak 14 deg wheel angle to strong 26 deg), and the rover clears a
+chair up to 0.8 m wide. The 1.1 m sideways limit stops a rover that is not coming back before the right wall.
+The left side is not protected by the limit, so keep the first 2 m of the hallway on the left clear.
+Cost: a 0.5 m swerve leaves less margin around the chair (about 0.2 m for a 0.6 m chair), so a wider chair may be brushed.
+
+Temporary service override on the Pi (it survives an SSH drop, and removing the file undoes it):
+
+```bash
+ssh -t sdp@169.254.174.68 'sudo mkdir -p /etc/systemd/system/paws-rover.service.d && printf "[Service]\nExecStart=\nExecStart=/home/sdp/paws-venv/bin/python /home/sdp/paws-rover/nav/scripts/rover_dashboard.py --hardware --obstacle-avoidance --manual-without-sonar --speed-mps 0.54 --host 0.0.0.0 --port 8082 --avoid-side right --avoid-clearance-m 0.5 --avoid-max-offset-m 1.1\n" | sudo tee /etc/systemd/system/paws-rover.service.d/hallway.conf >/dev/null && sudo systemctl daemon-reload && sudo systemctl restart paws-rover.service'
+```
+
+Back to the normal settings:
+
+```bash
+ssh -t sdp@169.254.174.68 'sudo rm /etc/systemd/system/paws-rover.service.d/hallway.conf && sudo systemctl daemon-reload && sudo systemctl restart paws-rover.service'
+```
 
 ## What is logged
 

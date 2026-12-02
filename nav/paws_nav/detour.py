@@ -46,6 +46,7 @@ class DetourSettings:
     swerve_max_m: float = 3.  # give up if this far along without gaining the clearance
     timeout_s: Optional[float] = None  # default: twice the route time plus 8 s
     # Stop-if-it-is-not-working limits (the rover must not wander off at a wall):
+    force_side: int = 0  # 0 = choose from the camera, +1 = always swerve right, -1 = always swerve left (narrow halls)
     max_offset_m: float = 1.5  # stop if this far sideways of the original line (a normal detour peaks near 0.9 m)
     return_check_m: float = 1.0  # after this much driving in the pass phase the rover must be nearly straight again
     return_yaw_deg: float = 20.  # ... within this many degrees of the original heading
@@ -61,6 +62,8 @@ class DetourSettings:
             raise ValueError('Speed must be 0.1-1.5 m/s')
         if not SONAR_MIN_CM < self.backstop_cm <= self.stop_cm < self.trigger_cm <= SONAR_MAX_CM:
             raise ValueError('Need backstop_cm <= stop_cm < trigger_cm <= 400')
+        if self.force_side not in (-1, 0, 1):
+            raise ValueError('force_side must be -1 (left), 0 (automatic) or +1 (right)')
         if not self.clearance_m < self.max_offset_m <= 5:
             raise ValueError('Need clearance_m < max_offset_m <= 5 m')
         if not (.3 <= self.return_check_m <= 3 and 5 <= self.return_yaw_deg <= 45 and .5 <= self.rejoin_check_m <= 5
@@ -244,7 +247,7 @@ class DetourCourse:
         return None, self.steer(target), PHASE_TEXT[FOLLOW]
 
     def start_swerve(self, obstacles, ahead, range_cm, elapsed):
-        self.side = self.choose_side(obstacles)
+        self.side = self.s.force_side or self.choose_side(obstacles)
         self.obstacle_y = self.y + range_cm / 100.
         self.detours += 1
         self.near_count = 0

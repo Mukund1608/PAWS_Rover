@@ -282,3 +282,52 @@ def test_normal_detours_stay_inside_the_new_limits():
 def test_bad_safety_settings_are_rejected(changes):
     with pytest.raises(ValueError):
         DetourSettings(**changes).validate()
+
+
+# ---- narrow hallway (8 ft = 2.4 m wide): start 0.8 m off the left wall and force the swerve to the right ----
+
+HALLWAY = dict(clearance_m=.5, max_offset_m=1.1, force_side=1)
+
+
+def hallway_gaps(sim, from_left_wall=.8, width=2.4):
+    xs = [row[1] for row in sim.trace]
+    return from_left_wall + min(xs) - ROVER_RADIUS, (width - from_left_wall) - max(xs) - ROVER_RADIUS
+
+
+def test_forced_side_beats_the_camera_choice():
+    auto = Sim([Box(.15, 3.0)], wall_y=12.).run()
+    assert auto.course.side == -1  # the chair is right of the line, so automatic goes left
+    forced = Sim([Box(.15, 3.0)], DetourSettings(force_side=1), wall_y=12.).run()
+    assert forced.course.side == 1 and forced.result.startswith('Passed'), forced.result
+
+
+def test_hallway_setup_keeps_clear_of_both_walls_and_the_chair():
+    module = globals()
+    saved = module["WHEEL_ANGLE_AT_FULL"]
+    try:
+        for wheel_angle in (14., 20., 26.):  # weaker and stronger turning than the 20 degrees we assume
+            for width in (.5, .6, .8):
+                module["WHEEL_ANGLE_AT_FULL"] = wheel_angle
+                sim = Sim([Box(0, 3.0, width=width)], DetourSettings(**HALLWAY), wall_y=30.).run()
+                left, right = hallway_gaps(sim)
+                assert sim.result.startswith('Passed'), (wheel_angle, width, sim.result)
+                assert left > .3 and right > .3 and sim.min_gap > 0, (wheel_angle, width, left, right, sim.min_gap)
+    finally:
+        module["WHEEL_ANGLE_AT_FULL"] = saved
+
+
+def test_in_the_hallway_the_sideways_limit_stops_it_before_the_right_wall():
+    sim = Sim([Box(0, 3.0)], DetourSettings(**HALLWAY), wall_y=30., left_steer_scale=0.).run()
+    assert sim.result.startswith('Stopped:')
+    assert hallway_gaps(sim)[1] > .2, hallway_gaps(sim)  # stopped with room to spare before the wall
+
+
+def test_centre_start_in_the_hallway_is_why_the_recipe_exists():
+    sim = Sim([Box(0, 3.0)], wall_y=30.).run()
+    left, right = hallway_gaps(sim, from_left_wall=1.2)
+    assert min(left, right) < .1  # default settings from the centre of an 8 ft hallway touch a wall
+
+
+def test_bad_force_side_is_rejected():
+    with pytest.raises(ValueError):
+        DetourSettings(force_side=2).validate()
