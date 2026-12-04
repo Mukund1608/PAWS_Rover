@@ -158,6 +158,19 @@ Copy them off the Pi to look at them, for example from the Mac:
 scp -r sdp@169.254.174.68:/home/sdp/paws-rover/nav/test_runs ~/Desktop/rover_logs
 ```
 
+## Obstacle avoidance + pet detection (test `avoid-pet`)
+
+Pick "Drive around obstacles, stop if a pet is seen" on the dashboard. It runs exactly the detour above, plus the
+pet test's rule: if the camera reports a dog or cat at 35% confidence or more, at any moment (follow, swerve, pass or
+rejoin), the rover stops and the result is `Passed: pet detected (dog 82%), stopped during swerve, 3.1 m along the
+route, +0.45 m sideways`. The pet check is not limited to the rover's path: any dog or cat in view stops the run, the
+same as the plain pet test. The log (`*_avoid-pet.json`) records the dog and cat confidence of every sample and the
+stop as an event, so a false stop (a chair read as a dog) can be told apart from a real one.
+
+What to look for: a run with only chairs should behave like `avoid` (swerve, rejoin, finish, no pet message); a run
+with a pet placed in view should stop with the pet message, including when the pet only comes into view mid-swerve.
+A pet standing exactly in the path is also covered by the sonar stops if the camera misses it.
+
 ## Assumptions to check on the rover
 
 - Speed 0.55 m/s at 0.12 throttle (from one straight test; the estimate of position depends on it).

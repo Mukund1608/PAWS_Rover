@@ -131,7 +131,7 @@ header{gap:16px;flex-wrap:wrap;padding-bottom:16px}
 <section class="panel"><div class="eyebrow">Animal detection</div><div id="animalState" role="status">Checking camera...</div><small>Camera and audio results are independent.</small><div class="controls"><button id="pump" style="touch-action:none">Hold to run water pump</button><span id="pumpState">Pump Off</span></div></section>
 <section class="panel">
 <div class="eyebrow">Rover tests</div>
-<label>Test <select id="testName"><option value="preflight">Stationary preflight</option><option value="straight">Drive straight for 5 seconds</option><option value="pet">Drive until pet detection (10 s limit)</option><option value="avoid">Drive around obstacle and finish the route (10 m default)</option><option value="box">Box drive (four timed legs)</option><option value="circuit">Lawnmower circuit (four strips)</option><option value="circuit-camera">Lawnmower circuit with detection pauses</option></select></label>
+<label>Test <select id="testName"><option value="preflight">Stationary preflight</option><option value="straight">Drive straight for 5 seconds</option><option value="pet">Drive until pet detection (10 s limit)</option><option value="avoid">Drive around obstacle and finish the route (10 m default)</option><option value="avoid-pet">Drive around obstacles, stop if a pet is seen</option><option value="box">Box drive (four timed legs)</option><option value="circuit">Lawnmower circuit (four strips)</option><option value="circuit-camera">Lawnmower circuit with detection pauses</option></select></label>
 <button id="runTest">Start test</button><p id="testResult" role="status">Select a test.</p>
 </section>
 </div>

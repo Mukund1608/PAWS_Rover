@@ -89,7 +89,7 @@ class Runtime(DashboardTests):
             if self.pump_requested and action in ('start','manual','test'):raise ValueError('Release pump before driving')
             if action == 'test':
                 name = data.get('test')
-                if self.mode != 'off' or name not in ('preflight', 'straight', 'pet', 'avoid', 'box', 'circuit', 'circuit-camera'):
+                if self.mode != 'off' or name not in ('preflight', 'straight', 'pet', 'avoid', 'avoid-pet', 'box', 'circuit', 'circuit-camera'):
                     raise ValueError('Stop the rover and select a test')
                 self.mode = 'test'
                 self.owner = owner

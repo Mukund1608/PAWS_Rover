@@ -335,3 +335,69 @@ def test_every_logged_sample_keeps_the_gyro_rate_and_acceleration(tmp_path):
     record = json.loads(next(tmp_path.glob('*_avoid.json')).read_text())
     assert record['samples'][0]['gyro_dps'] == [.1, -.2, 12.5]
     assert record['samples'][0]['accel'] == [.1, .2, 9.8] and record['samples'][0]['imu_ready'] is True
+
+# ---- avoid + pet: the avoid detour with the pet stop on top ----
+
+def test_avoid_pet_is_offered_and_starts(runtime):
+    start(runtime, 'avoid-pet')
+    assert runtime.mode == 'test' and runtime.detour is not None
+
+
+def test_avoid_pet_stops_with_message_when_a_pet_is_seen(runtime):
+    start(runtime, 'avoid-pet')
+    out = drive(runtime, avoid_sensors(runtime, sonar_cm=300., dog_confidence=.8, vision_ready=True))
+    assert out == (0, 0) and runtime.mode == 'off'
+    assert runtime.test_result.startswith('Passed: pet detected') and 'dog 80%' in runtime.test_result
+
+
+def test_avoid_pet_stops_for_a_cat_in_the_middle_of_a_swerve(runtime):
+    start(runtime, 'avoid-pet')
+    swerving = avoid_sensors(runtime, sonar_cm=140., obstacles=[(-5, 5, .3, 'chair')], vision_ready=True)
+    drive(runtime, swerving, cycles=3)
+    assert runtime.detour.phase == 'swerve'
+    swerving.update(cat_confidence=.6)
+    assert drive(runtime, swerving) == (0, 0)
+    assert runtime.mode == 'off' and 'pet detected' in runtime.test_result and 'cat 60%' in runtime.test_result
+    assert 'swerve' in runtime.test_result
+
+
+def test_avoid_pet_still_swerves_around_a_chair_when_no_pet(runtime):
+    start(runtime, 'avoid-pet')
+    sensors = avoid_sensors(runtime, sonar_cm=140., obstacles=[(-5, 5, .3, 'chair')], vision_ready=True,
+                            dog_confidence=0, cat_confidence=0)
+    out = drive(runtime, sensors, cycles=3)
+    assert out[0] > 0 and out[1] != 0 and runtime.mode == 'test' and runtime.detour.phase == 'swerve'
+
+
+def test_avoid_pet_ignores_a_faint_detection(runtime):
+    start(runtime, 'avoid-pet')
+    out = drive(runtime, avoid_sensors(runtime, sonar_cm=300., dog_confidence=.2, vision_ready=True))
+    assert out[0] > 0 and runtime.mode == 'test'
+
+
+def test_plain_avoid_does_not_stop_for_a_pet(runtime):
+    start(runtime, 'avoid')
+    out = drive(runtime, avoid_sensors(runtime, sonar_cm=300., dog_confidence=.9, vision_ready=True))
+    assert out[0] > 0 and runtime.mode == 'test'
+
+
+def test_avoid_pet_is_not_stopped_by_the_120_cm_rule(runtime):
+    start(runtime, 'avoid-pet')
+    out = drive(runtime, avoid_sensors(runtime, sonar_cm=100., vision_ready=True))
+    assert out[0] > 0 and runtime.mode == 'test'
+
+
+def test_avoid_pet_logs_the_pet_confidence_and_the_stop_event(tmp_path):
+    import json
+    with patch.object(threading.Thread, 'start'):
+        runtime = Runtime(RoverIO())
+    runtime.test_log_dir = tmp_path
+    start(runtime, 'avoid-pet')
+    drive(runtime, avoid_sensors(runtime, sonar_cm=300., dog_confidence=0, vision_ready=True))
+    drive(runtime, avoid_sensors(runtime, sonar_cm=300., dog_confidence=.9, vision_ready=True))
+    files = list(tmp_path.glob('*_avoid-pet.json'))
+    assert len(files) == 1
+    record = json.loads(files[0].read_text())
+    assert record['result'].startswith('Passed: pet detected')
+    assert record['samples'][-1]['dog'] == .9
+    assert any('pet detected' in event[1] for event in record['events'])

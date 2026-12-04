@@ -9,6 +9,8 @@ from run_logger import RunLogger
 
 MANUAL_THROTTLE_LIMIT = 0.15
 DRIVE_TEST_THROTTLE = 0.12
+AVOID_TESTS = ('avoid', 'avoid-pet')  # avoid-pet = the avoid test that also stops when a pet is seen
+PET_CONFIDENCE = .35
 MANUAL_THROTTLE_STEP = 0.03  # Per 100 ms control cycle.
 
 def manual_throttle(target, previous):
@@ -29,7 +31,7 @@ class DashboardTests:
         self.test_avoider = ObstacleAvoider()
         self.detour = None
         settings = {}
-        if name == 'avoid':
+        if name in AVOID_TESTS:
             self.detour = DetourCourse(DetourSettings(speed_mps=self.auto.speed, **self.avoid_params).validate())
             settings = asdict(self.detour.s)
         self.run_log = None
@@ -61,6 +63,7 @@ class DashboardTests:
         fields = dict(sonar_state=sensors.get('sonar_state'), sonar_cm=sensors.get('sonar_cm'),
                       motor=sensors.get('motor'), yaw_deg=sensors.get('yaw_deg'), cmd=list(command), phase=phase,
                       gyro_dps=sensors.get('gyro_dps'), accel=sensors.get('accel_mps2'), imu_ready=sensors.get('imu_ready'),
+                      dog=sensors.get('dog_confidence'), cat=sensors.get('cat_confidence'),
                       camera=[[o.label, round(o.left_deg, 1), round(o.right_deg, 1), round(o.closeness, 2)]
                               for o in sensors.get('obstacles', []) or []])
         if self.detour:
@@ -80,7 +83,7 @@ class DashboardTests:
         distance = sensors.get('sonar_cm')
         camera = sensors.get('vision_ready')
         obstacles = sensors.get('obstacles', [])
-        pet_detected = max(sensors.get('dog_confidence', 0), sensors.get('cat_confidence', 0)) >= .35
+        pet_detected = max(sensors.get('dog_confidence', 0), sensors.get('cat_confidence', 0)) >= PET_CONFIDENCE
         phase = None
         reason = None
         steering = 0.0
@@ -102,8 +105,15 @@ class DashboardTests:
                 return 0., angles[phase]
             reason = (f'Passed: steering commands acknowledged, {readiness}'
                       if len(self.test_angles_seen) == 3 else 'Failed: missing steering acknowledgement')
-        elif self.test_name == 'pet' and camera and pet_detected:
+        elif self.test_name in ('pet', 'avoid-pet') and camera and pet_detected:
             reason = 'Passed: pet detected, stopped'
+            if self.detour:  # avoid-pet: say where in the detour it happened, and keep it in the log
+                dog, cat = sensors.get('dog_confidence', 0), sensors.get('cat_confidence', 0)
+                animal, confidence = ('dog', dog) if dog >= cat else ('cat', cat)
+                phase = self.detour.phase
+                reason = (f'Passed: pet detected ({animal} {confidence:.0%}), stopped during {phase}, '
+                          f'{self.detour.y:.1f} m along the route, {self.detour.x:+.2f} m sideways')
+                self.detour.event(elapsed, reason)
         if reason is None and self.test_name in ('box', 'circuit', 'circuit-camera'):
             for duration, angle, label in self.course:
                 if elapsed < duration:
@@ -112,17 +122,17 @@ class DashboardTests:
                 elapsed -= duration
             else:
                 reason = 'Passed: timed course complete'
-        elif reason is None and self.test_name != 'avoid' and elapsed >= (5 if self.test_name == 'straight' else 10):
+        elif reason is None and self.test_name not in AVOID_TESTS and elapsed >= (5 if self.test_name == 'straight' else 10):
             reason = 'Passed: straight run complete' if self.test_name == 'straight' else 'Ended: target behavior not observed'
         clear_no_echo = fresh_no_echo(sensors)
         if reason is None:
             # The avoid test makes its own sonar decisions (trigger 150 cm, stop 60 cm); see paws_nav/detour.py.
-            sonar_block = None if self.test_name == 'avoid' else sonar_stop_reason(distance)
+            sonar_block = None if self.test_name in AVOID_TESTS else sonar_stop_reason(distance)
             if sonar_block:
                 reason = 'Stopped: ' + sonar_block
             elif not clear_no_echo and (distance is None or not 2 <= distance <= 400):
                 reason = 'Stopped: front sonar data unavailable'
-            elif self.test_name == 'avoid':
+            elif self.test_name in AVOID_TESTS:
                 reason, steering, phase = self.obstacle_course_step(sensors, time.monotonic())
             elif self.test_name == 'circuit-camera' and camera and pet_detected:
                 self.test_result = 'Course paused: pet detected'
@@ -130,7 +140,7 @@ class DashboardTests:
                 self.test_started += max(0., now - self.test_tick)
                 self.test_tick = now
                 return 0., 0.
-            elif self.test_name in ('pet', 'avoid', 'circuit-camera') and not camera and not clear_no_echo:
+            elif self.test_name in ('pet', 'circuit-camera') + AVOID_TESTS and not camera and not clear_no_echo:
                 reason = 'Failed: fresh camera detection required'
         self.test_tick = time.monotonic()
         motor = sensors.get('motor')
