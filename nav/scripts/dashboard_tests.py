@@ -5,6 +5,7 @@ from dataclasses import asdict
 from paws_nav.detour import DetourCourse, DetourSettings
 from paws_nav.obstacle_avoidance import ObstacleAvoider
 from paws_nav.ultrasonic import fresh_no_echo, sonar_stop_reason
+from frame_recorder import FrameRecorder
 from run_logger import RunLogger
 
 MANUAL_THROTTLE_LIMIT = 0.15
@@ -24,6 +25,8 @@ class DashboardTests:
     avoid_params = {}  # route_m, trigger_cm, stop_cm for the avoid test (rover_dashboard flags)
     test_log_dir = None  # where run logs go; None = do not log
     run_log = None
+    frame_recorder = None
+    record_frames_every = 1  # save every Nth camera frame of a logged run (0 = off); see frame_recorder.py
 
     def begin_test(self, name):
         self.test_name = name
@@ -35,10 +38,13 @@ class DashboardTests:
             self.detour = DetourCourse(DetourSettings(speed_mps=self.auto.speed, **self.avoid_params).validate())
             settings = asdict(self.detour.s)
         self.run_log = None
+        self.frame_recorder = None
         if self.test_log_dir is not None and not getattr(self.io, 'demo', False):
-            course = self.detour
-            self.run_log = RunLogger(self.test_log_dir, name, settings,
-                                     live=(lambda: (list(course.events), dict(max_offset_m=round(course.max_offset, 2)))) if course else None)
+            self.run_log = RunLogger(self.test_log_dir, name, settings, live=self.live_log_state)
+            if self.record_frames_every and hasattr(self.io, 'recorder'):
+                self.frame_recorder = FrameRecorder(self.run_log.path.with_name(self.run_log.path.stem + '_frames'),
+                                                    self.test_started, every=self.record_frames_every)
+                self.io.recorder = self.frame_recorder
         self.test_angles_seen = set()
         self.test_refused = 0
         self.test_tick = self.test_started
@@ -62,7 +68,7 @@ class DashboardTests:
             return
         fields = dict(sonar_state=sensors.get('sonar_state'), sonar_cm=sensors.get('sonar_cm'),
                       motor=sensors.get('motor'), yaw_deg=sensors.get('yaw_deg'), cmd=list(command), phase=phase,
-                      gyro_dps=sensors.get('gyro_dps'), accel=sensors.get('accel_mps2'), imu_ready=sensors.get('imu_ready'),
+                      gyro_dps=sensors.get('gyro_dps'), accel=sensors.get('accel_mps2'), imu_ready=sensors.get('imu_ready'), frame_id=sensors.get('frame_id'),
                       dog=sensors.get('dog_confidence'), cat=sensors.get('cat_confidence'),
                       camera=[[o.label, round(o.left_deg, 1), round(o.right_deg, 1), round(o.closeness, 2)]
                               for o in sensors.get('obstacles', []) or []])
@@ -70,13 +76,26 @@ class DashboardTests:
             fields.update(self.detour.snapshot())
         self.run_log.sample(time.monotonic() - self.test_started, **fields)
 
+    def live_log_state(self):
+        """(events, extra) saved with the run record, while it runs and when it ends."""
+        course, recorder = self.detour, self.frame_recorder
+        extra = dict(max_offset_m=round(course.max_offset, 2)) if course else {}
+        if recorder:
+            extra['frames'] = recorder.summary()
+        return (list(course.events) if course else []), extra
+
     def end_test_log(self, reason):
         """Save the run record (once). Called whenever a test ends, however it ends."""
         log, self.run_log = self.run_log, None
         if log:
-            course = self.detour
-            log.finish(reason, events=course.events if course else None,
-                       extra=dict(max_offset_m=round(course.max_offset, 2)) if course else None)
+            recorder = self.frame_recorder
+            if recorder:
+                if getattr(self.io, 'recorder', None) is recorder:
+                    self.io.recorder = None  # the camera thread stops handing over frames
+                recorder.close()  # writes what is still queued; the summary saved below is then final
+            events, extra = self.live_log_state()
+            self.frame_recorder = None
+            log.finish(reason, events=events, extra=extra)
 
     def test_step(self, sensors):
         elapsed = time.monotonic() - self.test_started

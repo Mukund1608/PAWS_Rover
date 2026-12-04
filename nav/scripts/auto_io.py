@@ -27,7 +27,7 @@ class DemoIO:
 class HardwareIO:
     demo=False
     def __init__(self):
-        self.lock=threading.Lock();self.link=None;self.jpeg=None;self.frame_at=0
+        self.lock=threading.Lock();self.link=None;self.jpeg=None;self.frame_at=0;self.recorder=None  # recorder: frame_recorder.FrameRecorder while a test is being logged
         self.vision={};self.error='Camera detector starting';self.running=True
         threading.Thread(target=self._vision,daemon=True).start()
     def _vision(self):
@@ -36,6 +36,7 @@ class HardwareIO:
             import numpy as np
             from PIL import Image
             from detector_backends import YOLO, HailoYolo, detect, DEFAULT_OBSTACLE_CLASSES
+            from frame_recorder import describe
             from picamera2 import Picamera2
             from picamera2.encoders import JpegEncoder
             from picamera2.outputs import FileOutput
@@ -71,6 +72,10 @@ class HardwareIO:
                         dog_confidence=max([d['conf'] for d in pets if d['label']=='dog'] or [0]),
                         cat_confidence=max([d['conf'] for d in pets if d['label']=='cat'] or [0]))
                     self.error=None
+                recorder=self.recorder
+                if recorder:
+                    try:recorder.offer(frame_id,jpeg,captured,describe(pets,obstacles),self.vision.get('backend'))
+                    except Exception:pass  # data collection must never take the camera or the rover down
                 time.sleep(.1)
         except Exception as e:
             with self.lock:self.error=str(e);self.vision={}

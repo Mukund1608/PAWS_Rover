@@ -286,6 +286,7 @@ def main():
     p.add_argument('--avoid-side',choices=('auto','left','right'),default='auto',help='Avoid test: swerve side. auto = camera decides; left/right forces it (use in a narrow hallway so it never swerves toward the near wall)')
     p.add_argument('--avoid-clearance-m',type=float,default=.6,help='Avoid test: how far sideways to swerve to clear the obstacle (default 0.6; 0.5 for an 8 ft hallway)')
     p.add_argument('--avoid-max-offset-m',type=float,default=1.5,help='Avoid test: stop if this far sideways of the line (default 1.5; 1.1 for an 8 ft hallway)')
+    p.add_argument('--frame-every',type=int,default=1,help='Save every Nth camera frame with each logged test run, for data collection (default 1 = every frame, 0 = off)')
     p.add_argument('--wheelbase-m',type=float,default=.3);p.add_argument('--wheel-angle-deg',type=float,default=20)
     args=p.parse_args()
     avoid_params=dict(route_m=args.route_m,trigger_cm=args.avoid_trigger_cm,stop_cm=args.avoid_stop_cm,clearance_m=args.avoid_clearance_m,max_offset_m=args.avoid_max_offset_m,force_side={'auto':0,'left':-1,'right':1}[args.avoid_side])
@@ -295,6 +296,7 @@ def main():
     battery = BatteryTelemetry() if args.hardware else None
     sightings = Sightings(Path.home() / '.local/share/paws-rover/sightings.sqlite3') if args.hardware else None
     runtime=Runtime(HardwareIO() if args.hardware else DemoIO(),manual_without_sonar=args.manual_without_sonar and args.hardware,imu_only_auto=args.imu_only_auto and args.hardware,open_loop_auto=args.open_loop_auto and args.hardware,obstacle_avoidance=args.obstacle_avoidance,speed_mps=args.speed_mps,avoid_params=avoid_params,heading_trial=args.heading_trial,wheelbase_m=args.wheelbase_m,wheel_angle_deg=args.wheel_angle_deg,battery=battery,sightings=sightings)
+    runtime.record_frames_every=args.frame_every
     server=ThreadingHTTPServer((args.host,args.port),handler(runtime))
     print(f"PAWS {'HARDWARE — motors require explicit Start' if args.hardware else 'DEMO — no hardware access'} on http://localhost:{args.port}",flush=True)
     try:server.serve_forever()
