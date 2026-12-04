@@ -11,7 +11,12 @@ from run_logger import RunLogger
 MANUAL_THROTTLE_LIMIT = 0.15
 DRIVE_TEST_THROTTLE = 0.12
 AVOID_TESTS = ('avoid', 'avoid-pet')  # avoid-pet = the avoid test that also stops when a pet is seen
-PET_CONFIDENCE = .35
+PET_CONFIDENCE = .5  # a pet counts as detected at this confidence (the camera's own floor is 35%, so weaker detections are still logged)
+# avoid-pet: after the first sighting the rover keeps going until the pet is about 2 ft away, then stops.
+PET_KEEP_CONFIDENCE = .35  # once a pet has been seen, any detection this strong keeps it "in view"
+PET_STOP_CLOSENESS = .78  # the bottom edge of the pet's box at this fraction of the picture height = about 2 ft after braking
+PET_LOST_S = .8  # stop if the pet has not been detected for this long after it was seen
+PET_MAX_EXTRA_M = 1.0  # stop after driving this far (estimated) since it was first seen
 MANUAL_THROTTLE_STEP = 0.03  # Per 100 ms control cycle.
 
 def manual_throttle(target, previous):
@@ -26,6 +31,7 @@ class DashboardTests:
     test_log_dir = None  # where run logs go; None = do not log
     run_log = None
     frame_recorder = None
+    pet_seen = None  # avoid-pet: what we know about the pet once it has been seen
     record_frames_every = 1  # save every Nth camera frame of a logged run (0 = off); see frame_recorder.py
 
     def begin_test(self, name):
@@ -39,6 +45,7 @@ class DashboardTests:
             settings = asdict(self.detour.s)
         self.run_log = None
         self.frame_recorder = None
+        self.pet_seen = None
         if self.test_log_dir is not None and not getattr(self.io, 'demo', False):
             self.run_log = RunLogger(self.test_log_dir, name, settings, live=self.live_log_state)
             if self.record_frames_every and hasattr(self.io, 'recorder'):
@@ -68,13 +75,57 @@ class DashboardTests:
             return
         fields = dict(sonar_state=sensors.get('sonar_state'), sonar_cm=sensors.get('sonar_cm'),
                       motor=sensors.get('motor'), yaw_deg=sensors.get('yaw_deg'), cmd=list(command), phase=phase,
-                      gyro_dps=sensors.get('gyro_dps'), accel=sensors.get('accel_mps2'), imu_ready=sensors.get('imu_ready'), frame_id=sensors.get('frame_id'),
+                      gyro_dps=sensors.get('gyro_dps'), accel=sensors.get('accel_mps2'), imu_ready=sensors.get('imu_ready'), frame_id=sensors.get('frame_id'), pets=sensors.get('pets'),
                       dog=sensors.get('dog_confidence'), cat=sensors.get('cat_confidence'),
                       camera=[[o.label, round(o.left_deg, 1), round(o.right_deg, 1), round(o.closeness, 2)]
                               for o in sensors.get('obstacles', []) or []])
         if self.detour:
             fields.update(self.detour.snapshot())
         self.run_log.sample(time.monotonic() - self.test_started, **fields)
+
+    def pet_step(self, sensors, elapsed):
+        """The pet rule of the avoid-pet test. Returns a stop reason, or None to keep driving.
+
+        First sighting = a dog or cat at PET_CONFIDENCE or more. Then the rover keeps following the detour until the pet's
+        box reaches PET_STOP_CLOSENESS (about 2 ft), the pet has not been seen for PET_LOST_S, or it has driven
+        PET_MAX_EXTRA_M since the first sighting. A sighting during the swerve or pass (the phases that run along a wall)
+        stops it at once. The distance comes from where the pet's feet sit in the picture: the sonar cannot be used,
+        its single beam does not point at a pet that is off to one side."""
+        course = self.detour
+        pets = []
+        if sensors.get('vision_ready'):
+            if 'pets' in sensors:
+                pets = [p for p in sensors['pets'] or [] if p.get('label') in ('dog', 'cat')]
+            else:  # a source that only reports confidences: no distance, so only the lost / distance limits apply
+                pets = [dict(label=name, conf=sensors.get(name + '_confidence', 0), closeness=None)
+                        for name in ('dog', 'cat') if sensors.get(name + '_confidence', 0) > 0]
+        best = max(pets, key=lambda p: p['conf'], default=None)
+        seen = self.pet_seen
+        if seen is None:
+            if not best or best['conf'] < PET_CONFIDENCE:
+                return None
+            seen = self.pet_seen = dict(first_y=course.y)
+            course.event(elapsed, f"pet sighted: {best['label']} {best['conf']:.0%} while {course.phase}")
+        if best and best['conf'] >= PET_KEEP_CONFIDENCE:
+            seen.update(at=elapsed, label=best['label'], conf=best['conf'], closeness=best.get('closeness'))
+        seen.setdefault('at', elapsed)
+        phase = course.phase
+        what = f"{seen.get('label', 'pet')} {seen.get('conf', 0):.0%}"
+        closeness = seen.get('closeness')
+        if phase in ('swerve', 'pass'):
+            why = f'it was seen during the {phase}'
+        elif closeness is not None and closeness >= PET_STOP_CLOSENESS:
+            why = f'it is close (feet at {closeness:.0%} of the picture height, about 2 ft)'
+        elif elapsed - seen['at'] > PET_LOST_S:
+            why = 'it left the camera view'
+        elif course.y - seen['first_y'] >= PET_MAX_EXTRA_M:
+            why = f'{PET_MAX_EXTRA_M:.1f} m driven since it was first seen'
+        else:
+            return None
+        reason = (f'Passed: pet detected ({what}), stopped because {why}; {phase}, '
+                  f'{course.y:.1f} m along the route, {course.x:+.2f} m sideways')
+        course.event(elapsed, reason)
+        return reason
 
     def live_log_state(self):
         """(events, extra) saved with the run record, while it runs and when it ends."""
@@ -124,15 +175,11 @@ class DashboardTests:
                 return 0., angles[phase]
             reason = (f'Passed: steering commands acknowledged, {readiness}'
                       if len(self.test_angles_seen) == 3 else 'Failed: missing steering acknowledgement')
-        elif self.test_name in ('pet', 'avoid-pet') and camera and pet_detected:
+        elif self.test_name == 'pet' and camera and pet_detected:
             reason = 'Passed: pet detected, stopped'
-            if self.detour:  # avoid-pet: say where in the detour it happened, and keep it in the log
-                dog, cat = sensors.get('dog_confidence', 0), sensors.get('cat_confidence', 0)
-                animal, confidence = ('dog', dog) if dog >= cat else ('cat', cat)
-                phase = self.detour.phase
-                reason = (f'Passed: pet detected ({animal} {confidence:.0%}), stopped during {phase}, '
-                          f'{self.detour.y:.1f} m along the route, {self.detour.x:+.2f} m sideways')
-                self.detour.event(elapsed, reason)
+        elif self.test_name == 'avoid-pet':
+            reason = self.pet_step(sensors, elapsed)
+            phase = self.detour.phase if reason else None
         if reason is None and self.test_name in ('box', 'circuit', 'circuit-camera'):
             for duration, angle, label in self.course:
                 if elapsed < duration:
@@ -174,6 +221,8 @@ class DashboardTests:
         front = 'no echo' if clear_no_echo else f'{distance:.0f} cm'
         if phase:
             self.test_result = f'{phase}: {self.detour.y:.1f}/{self.detour.s.route_m:.0f} m estimated, front {front}'
+            if self.pet_seen:
+                self.test_result += f" | pet in view: {self.pet_seen.get('label')} {self.pet_seen.get('conf', 0):.0%}"
         else:
             self.test_result = f'{label if self.course else self.test_name}: {elapsed:.1f} s, front {front}'
         command = (manual_throttle(DRIVE_TEST_THROTTLE, self.previous_manual_throttle), steering)

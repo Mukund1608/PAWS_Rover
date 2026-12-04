@@ -20,6 +20,7 @@ class DemoIO:
         return dict(connected=True,imu_ready=True,yaw_deg=self.yaw,sonar_cm=70 if self.inject=='sonar' else 200,
                     vision_ready=self.inject!='lost',frame_id=self.frame,
                     dog_confidence=.9 if self.inject=='dog' else 0,obstacles=obstacle,
+                    pets=[dict(label='dog',conf=.9,closeness=.7,left_deg=-5.,right_deg=5.)] if self.inject=='dog' else [],
                     camera_error=None,demo=True)
     def send(self,t,s):self.command=(t,s);return self.command
     def close(self):self.command=(0,0)
@@ -70,7 +71,8 @@ class HardwareIO:
                 with self.lock:
                     self.vision=dict(backend="AI HAT+" if isinstance(model,HailoYolo) and not model._using_fallback else "CPU fallback",at=captured,sighting_jpeg=jpeg if pets else None,frame_id=frame_id,obstacles=[d['obstacle'] for d in obstacles],
                         dog_confidence=max([d['conf'] for d in pets if d['label']=='dog'] or [0]),
-                        cat_confidence=max([d['conf'] for d in pets if d['label']=='cat'] or [0]))
+                        cat_confidence=max([d['conf'] for d in pets if d['label']=='cat'] or [0]),
+                        pets=[dict(label=d['label'],conf=round(d['conf'],3),closeness=round(d['obstacle'].closeness,3),left_deg=round(d['obstacle'].left_deg,1),right_deg=round(d['obstacle'].right_deg,1)) for d in pets])
                     self.error=None
                 recorder=self.recorder
                 if recorder:
@@ -94,13 +96,13 @@ class HardwareIO:
             return dict(connected=status['motor'] is not None,pump_reported=(self.link._latest('PUMP',.5) or (None,))[0],motor=status['motor'],transport=self.link.port,imu_ready=bool(att and att[1]),
                         accel_ready=acc is not None,accel_model=('BMI270' if acc[0] == 270 else 'KX'+str(int(acc[0]))) if acc else None,accel_mps2=list(acc[1:]) if acc else None,
                         gyro_dps=list(imu[3:]) if imu else None, yaw_deg=att[0] if att else None,sonar_cm=status['sonar_cm'], recent_sonar_ranges=status['recent_sonar_ranges'], sonar_state=status.get('sonar_state', 'unavailable'),
-                        detector_backend=v.get('backend') if ready else None,vision_ready=ready,frame_id=v.get('frame_id'),sighting_jpeg=v.get('sighting_jpeg') if ready else None,dog_confidence=v.get('dog_confidence',0),cat_confidence=v.get('cat_confidence',0),
+                        detector_backend=v.get('backend') if ready else None,vision_ready=ready,frame_id=v.get('frame_id'),sighting_jpeg=v.get('sighting_jpeg') if ready else None,dog_confidence=v.get('dog_confidence',0),cat_confidence=v.get('cat_confidence',0),pets=v.get('pets',[]) if ready else [],
                         obstacles=v.get('obstacles',[]),camera_error=error or (None if ready else 'Camera/inference stale'),demo=False)
         except Exception as e:
             with self.lock:v=dict(self.vision);error=self.error;camera_age=time.monotonic()-self.frame_at
             ready=not error and camera_age<.5 and 0<=time.monotonic()-v.get('at',0)<1.5
             return dict(connected=False,imu_ready=False,motor=None,yaw_deg=None,sonar_cm=None,sonar_state='unavailable',
-                        detector_backend=v.get('backend') if ready else None,vision_ready=ready,frame_id=v.get('frame_id'),sighting_jpeg=v.get('sighting_jpeg') if ready else None,dog_confidence=v.get('dog_confidence',0),cat_confidence=v.get('cat_confidence',0),
+                        detector_backend=v.get('backend') if ready else None,vision_ready=ready,frame_id=v.get('frame_id'),sighting_jpeg=v.get('sighting_jpeg') if ready else None,dog_confidence=v.get('dog_confidence',0),cat_confidence=v.get('cat_confidence',0),pets=v.get('pets',[]) if ready else [],
                         obstacles=v.get('obstacles',[]),camera_error=error or (None if ready else 'Camera/inference stale'),
                         error=str(e),demo=False)
     def send(self,t,s,*,manual_sonar_bypass=False,allow_no_echo=False):

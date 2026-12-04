@@ -59,6 +59,7 @@ class DetourSettings:
     rejoin_gain_m: float = .2  # ... by at least this much
     blind_s: float = 2.  # stop if the sonar has no echo this long while still angled off the line in the pass phase
     blind_yaw_deg: float = 20.  # "angled": a wall seen at this angle bounces the sonar pulse away, so no echo is not "clear"
+    frozen_gyro_s: float = .8  # stop if all three gyro rates read exactly 0 this long while driving (a working gyro never does)
 
     def validate(self):
         if not 3 <= self.route_m <= 30:
@@ -75,7 +76,8 @@ class DetourSettings:
                 and 0 < self.rejoin_tol_m <= .3 and 1 <= self.rejoin_yaw_deg <= 15):
             raise ValueError('Bad rejoin settings')
         if not (.3 <= self.return_check_m <= 3 and 5 <= self.return_yaw_deg <= 45 and .5 <= self.rejoin_check_m <= 5
-                and 0 < self.rejoin_gain_m < 1 and .2 <= self.blind_s <= 10 and 5 <= self.blind_yaw_deg <= 45):
+                and 0 < self.rejoin_gain_m < 1 and .2 <= self.blind_s <= 10 and 5 <= self.blind_yaw_deg <= 45
+                and .3 <= self.frozen_gyro_s <= 5):
             raise ValueError('Bad return/rejoin/blind check settings')
         return self
 
@@ -104,6 +106,7 @@ class DetourCourse:
         self.near_count = 0
         self.sonar_lost = False
         self.blind_since = None  # elapsed time the rover became angled AND the sonar had no echo
+        self.frozen_for = 0.  # seconds of driving with the gyro reading exactly zero on every axis
         self.rejoin_x0 = 0.  # |x| when the rejoin phase began
         self.events = []
         self.last_range_cm = None
@@ -161,6 +164,17 @@ class DetourCourse:
             return 'Stopped: fresh camera required for detour test', 0., ''
         if not 0 <= dt <= .5:
             return 'Stopped: obstacle course control timing gap', 0., ''
+        # A frozen gyro (Dec 4: all three rates exactly 0 for a whole run) leaves the heading and position meaningless while
+        # the steering stays at full lock. A working gyro always shows some noise; in 40 logged runs the longest run of exact
+        # zeros was 0.1 s, against 4.2 s in the frozen one.
+        rates = sensors.get('gyro_dps')
+        if moving and isinstance(rates, (list, tuple)) and len(rates) >= 3 and all(v == 0. for v in rates):
+            self.frozen_for += dt
+            if self.frozen_for >= s.frozen_gyro_s:
+                return (f'Stopped: gyro frozen (all three rates read exactly 0 for {self.frozen_for:.1f} s while driving), '
+                        'so the heading cannot be trusted'), 0., ''
+        else:
+            self.frozen_for = 0.
         if elapsed >= s.timeout:
             return f'Ended: course timed out at {self.y:.1f} of {s.route_m:.0f} m (estimated)', 0., ''
         if self.origin is None:

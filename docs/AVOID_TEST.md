@@ -60,6 +60,7 @@ These checks stop the rover early with a message saying which one fired:
 | `not rejoining the line` | In the rejoin phase, after 2.0 m of driving it must be at least 0.2 m closer to the line | `rejoin_check_m`, `rejoin_gain_m` |
 | `drifted ... m sideways` | Estimated offset from the line is more than 1.5 m (normal detours peak near 0.9 m) | `max_offset_m` |
 | `sonar blind ... while angled` | In the pass phase, no sonar echo for 2.0 s while more than 20 deg off the line (a wall seen at an angle bounces the pulse away, so "no echo" is not "clear") | `blind_s`, `blind_yaw_deg` |
+| `gyro frozen` | All three gyro rates read exactly 0 for 0.8 s while driving. A working gyro always shows some noise (in 40 logged runs the longest run of exact zeros was 0.1 s); in the Dec 4 run `052725` the gyro read 0 for the whole run, the heading never changed and the steering sat at full lock for 2 s | `frozen_gyro_s` |
 
 In the simulator (which includes the real 0.3 s steering delay), a rover that cannot steer back stops about
 1 m past the chair at 1.1-1.4 m sideways: by the sideways limit in the hallway settings (1.1 m), by
@@ -160,16 +161,20 @@ scp -r sdp@169.254.174.68:/home/sdp/paws-rover/nav/test_runs ~/Desktop/rover_log
 
 ## Obstacle avoidance + pet detection (test `avoid-pet`)
 
-Pick "Drive around obstacles, stop if a pet is seen" on the dashboard. It runs exactly the detour above, plus the
-pet test's rule: if the camera reports a dog or cat at 35% confidence or more, at any moment (follow, swerve, pass or
-rejoin), the rover stops and the result is `Passed: pet detected (dog 82%), stopped during swerve, 3.1 m along the
-route, +0.45 m sideways`. The pet check is not limited to the rover's path: any dog or cat in view stops the run, the
-same as the plain pet test. The log (`*_avoid-pet.json`) records the dog and cat confidence of every sample and the
-stop as an event, so a false stop (a chair read as a dog) can be told apart from a real one.
+Pick "Drive around obstacles, stop if a pet is seen" on the dashboard. It runs exactly the detour above, plus a pet rule:
 
-What to look for: a run with only chairs should behave like `avoid` (swerve, rejoin, finish, no pet message); a run
-with a pet placed in view should stop with the pet message, including when the pet only comes into view mid-swerve.
-A pet standing exactly in the path is also covered by the sonar stops if the camera misses it.
+1. **Sighting:** the camera reports a dog or cat at **50% or more**. (The camera's own floor is 35%; weaker detections are still logged with their frames but do not count.)
+2. **Approach:** the rover keeps following the detour logic and stops when the first of these happens:
+   - the bottom edge of the pet's box reaches 78% of the picture height, about **2 ft** from the pet after braking;
+   - the pet has not been detected (at 35% or more) for 0.8 s;
+   - it has driven 1.0 m (estimated) since the first sighting.
+3. **Swerve or pass:** a sighting while swerving or passing (the phases that run along a wall) stops it at once.
+
+The result reads like `Passed: pet detected (dog 67%), stopped because it is close (feet at 79% of the picture height, about 2 ft); rejoin, 5.7 m along the route, +0.15 m sideways`. The log (`*_avoid-pet.json`) records every pet's confidence and box position per sample (`pets`), a `pet sighted` event and the final stop, so a false stop (a chair read as a dog) can be told apart from a real one.
+
+**Where 78% comes from.** The sonar cannot measure the pet (its single beam does not point at a pet off to one side, and in the Dec 4 runs it read 170-200 cm of something else), so the distance comes from where the pet's feet sit in the picture. On a flat floor that gives distance about 0.19 m / (closeness - 0.54), with 0.54 being the horizon height in the picture. That constant was calibrated from two frames (the pet at closeness 0.68-0.70 when the rover stopped about 3.5 ft away; the rover coasts about 0.2 m after the stop decision). Treat it as a first estimate: measure the real distance after each run and adjust `PET_STOP_CLOSENESS` in `dashboard_tests.py`. The laptop-screen test pet has its feet above the laptop base, so the rover will stop slightly closer to the laptop than to a real pet with the same box.
+
+What to look for: a run with only chairs should behave like `avoid` (swerve, rejoin, finish, no pet message); a run with a pet should stop about 2 ft away with the pet message.
 
 ## Assumptions to check on the rover
 

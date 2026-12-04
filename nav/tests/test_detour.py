@@ -228,6 +228,32 @@ def test_missing_gyro_or_camera_stops():
     assert 'timing' in course.step(ok, .3, 1.5, True)[0]
 
 
+def test_a_frozen_gyro_stops_the_rover():
+    course = DetourCourse()
+    ok = dict(imu_ready=True, vision_ready=True, yaw_deg=10., sonar_cm=300., sonar_state='range', obstacles=[],
+              gyro_dps=[0., 0., 0.])
+    out = None
+    for i in range(12):
+        out = course.step(ok, i * .1, .1, True)
+        if out[0]:
+            break
+    assert out[0] and 'gyro frozen' in out[0] and i >= 7  # not before 0.8 s
+
+
+def test_a_gyro_that_shows_any_noise_or_a_stationary_rover_is_not_stopped():
+    course = DetourCourse()
+    base = dict(imu_ready=True, vision_ready=True, yaw_deg=10., sonar_cm=300., sonar_state='range', obstacles=[])
+    for i in range(40):  # a working gyro: small bias values, an occasional exact zero on one axis
+        rates = [0., -.06, -.12] if i % 3 == 0 else [.06, 0., -.18]
+        assert course.step(dict(base, gyro_dps=rates), i * .1, .1, True)[0] is None
+    for i in range(40):  # all zeros but the rover is not moving yet: not counted
+        assert course.step(dict(base, gyro_dps=[0., 0., 0.]), 5 + i * .1, .1, False)[0] is None
+    for i in range(7):  # short stretch of zeros that ends before 0.8 s resets
+        assert course.step(dict(base, gyro_dps=[0., 0., 0.]), 10 + i * .1, .1, True)[0] is None
+    assert course.step(dict(base, gyro_dps=[.06, 0., 0.]), 11., .1, True)[0] is None and course.frozen_for == 0.
+    assert course.step(dict(base, gyro_dps=None), 11.1, .1, True)[0] is None  # no rates at all is the 'imu_ready' rule's job
+
+
 # ---- stop-if-it-is-not-working checks ----------------------------------------------------
 
 def test_wheels_that_will_not_steer_back_are_stopped_within_a_metre_or_so():
