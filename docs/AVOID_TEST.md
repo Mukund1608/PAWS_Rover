@@ -180,6 +180,17 @@ What to look for: a run with only chairs should behave like `avoid` (swerve, rej
 
 The main test for demo day, first in the dashboard dropdown ("DEMO: straight line test"); the older tests sit under "Other tests". It is exactly `avoid-pet` (below) under its own name: it drives the straight route, swerves around obstacles with the sonar-led swerve, rejoins the line, and stops with `Passed: pet detected (...)` about 2 ft from a dog or cat (50% confidence or more). Logs are saved as `*_demo.json` (and `*_demo_frames/`). `avoid` (no pet rule) and `avoid-pet` still exist and behave identically.
 
+## Lawnmower circuit with detection (`lawnmower`, secondary test)
+
+A search pattern for open floor, kept for when there is space; it is not meant for the 8 ft hallway. It drives **4 strips of 6 m** (`--lawn-strips`, `--lawn-strip-m` on the dashboard) joined by U-turns, and every strip is the same detour course as `demo`: the sonar-led swerve around obstacles, the rejoin, all the fail-safes, and the same pet rule (50% sighting, stop about 2 ft away; a pet seen during a swerve, pass or U-turn stops it at once). It ends with `Passed: pet detected (...)`, or with `Ended: 4 strip(s) of 6 m finished with N detour(s), no pet found`. It replaces the old timed lawnmower test, which used 1.6 m strips, no gyro and no swerving.
+
+- **U-turns** are closed on the gyro heading, not timed: full steering lock (30 degrees) until the heading has turned 170 degrees (about 1.6 m of driving), then the next strip starts along the new heading. They alternate left, right, left, so the strips march sideways, about 1 m apart.
+- **A strip that reaches its end in the middle of a detour** keeps going (up to 4 m, `overrun_m`) until it is back on its line, and only then turns. A detour takes about 7 m, so a 6 m strip with an obstacle in it is 7 m long. If it still is not back on the line, the test stops with the usual "not rejoining" or "before rejoining" message instead of turning from a bad position.
+- **U-turn fail-safes:** stop if the heading does not follow the steering (10 degrees after 0.5 m), if the turn is not done within 4 m or the time limit, if the sonar reads 50 cm or less, or if the gyro or camera is missing or the gyro frozen.
+- **The sideways limits come from the same dashboard flags as `demo`.** The Pi's hallway flags (swerve always right, 0.5 m out, 1.1 m sideways limit) apply to every strip; for an open floor use the defaults (clearance 0.6 m, limit 1.5 m, side automatic) if you want it to choose the swerve side.
+- Logged as `*_lawnmower.json` (the samples carry `strip` and `strips`; events are prefixed `strip 2/4:`).
+- Not yet driven on the rover: only simulated and unit-tested. Try a short one first (`--lawn-strips 2 --lawn-strip-m 4`), with the pet well off to one side.
+
 ## Sonar-led swerve (standard in `avoid` and `avoid-pet`)
 
 Why: the camera model has no "recycling bin" class, so in the Dec 5 runs the swerve only started when it happened to call the bin a "dining table". The sonar reliably sees the bin, so **the sonar alone starts the swerve**. It was first tried as separate `avoid-sonar` tests; after the hallway runs (Dec 7) it replaced the camera-confirmed trigger in both tests.

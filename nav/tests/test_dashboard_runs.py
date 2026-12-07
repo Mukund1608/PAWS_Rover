@@ -51,27 +51,8 @@ def test_timeout_and_lost_heartbeat(runtime):
     assert runtime.mode == "off" and runtime.io.command == (0, 0)
     assert "heartbeat" in runtime.test_result
 
-@pytest.mark.parametrize("name,seconds", [("circuit-camera", 21)])
-def test_course_finishes_and_stops(runtime, name, seconds):
-    start(runtime, name)
-    assert sum(item[0] for item in runtime.course) == seconds
-    assert runtime.test_step(runtime.io.snapshot()) == (.03, 0)
-    runtime.test_started -= seconds + .1
-    assert runtime.test_step(runtime.io.snapshot()) == (0, 0)
-    assert runtime.mode == "off" and "complete" in runtime.test_result
-
-def test_pet_detection_pauses_course(runtime):
-    start(runtime, "circuit-camera")
-    runtime.io.inject = "dog"
-    runtime.test_tick -= 1
-    previous = runtime.test_started
-    assert runtime.test_step(runtime.io.snapshot()) == (0, 0)
-    assert runtime.test_started > previous + .9
-    runtime.io.inject = "clear"
-    assert runtime.test_step(runtime.io.snapshot()) == (.03, 0)
-
 def test_sonar_and_reported_motor_stop(runtime):
-    start(runtime, "circuit-camera")
+    start(runtime, "pet")
     sensors = runtime.io.snapshot()
     sensors["sonar_cm"] = 20
     assert runtime.test_step(sensors) == (0, 0) and runtime.mode == "off"
@@ -156,8 +137,8 @@ def test_fresh_no_echo_continues_timed_test_until_normal_end(runtime):
     assert "straight run complete" in runtime.test_result
 
 
-def test_circuit_requires_fresh_sonar_telemetry(runtime):
-    start(runtime, "circuit-camera")
+def test_pet_test_requires_fresh_sonar_telemetry(runtime):
+    start(runtime, "pet")
     sensors = runtime.io.snapshot()
     sensors.update(sonar_cm=None, sonar_state="unavailable")
     assert runtime.test_step(sensors) == (0, 0)
@@ -173,7 +154,7 @@ def test_straight_continues_with_camera_obstacle_and_far_sonar(runtime):
     assert runtime.test_step(sensors) == (.12, 0)
 
 
-@pytest.mark.parametrize('test_name', ['straight', 'pet', 'circuit-camera'])  # avoid: see below
+@pytest.mark.parametrize('test_name', ['straight', 'pet'])  # avoid: see below
 def test_driving_diagnostics_stop_at_120_cm(runtime, test_name):
     start(runtime, test_name)
     sensors = runtime.io.snapshot()
@@ -575,4 +556,87 @@ def test_demo_logs_under_its_own_name(tmp_path):
 def test_the_dashboard_offers_the_short_list_of_tests():
     names = rover_dashboard_test_names()
     assert names[0] == 'demo'
-    assert names == ['demo', 'preflight', 'straight', 'pet', 'avoid', 'avoid-pet', 'circuit-camera']
+    assert names == ['demo', 'preflight', 'straight', 'pet', 'avoid', 'avoid-pet', 'lawnmower']
+
+
+# ---- the lawnmower test: strips of the detour logic joined by U-turns, with the pet rule ----
+
+def start_lawnmower(runtime, strips=2, strip_m=3.):
+    runtime.lawn_params = dict(strips=strips, strip_m=strip_m)
+    start(runtime, 'lawnmower')
+    runtime.io.command = (.12, 0)  # the simulated rover is moving, so the course counts distance
+
+
+def drive_to_the_u_turn(runtime):
+    sensors = avoid_sensors(runtime, sonar_cm=None, vision_ready=True)
+    sensors['sonar_state'] = 'no_echo'
+    for _ in range(200):
+        drive(runtime, sensors)
+        if runtime.detour.phase == 'uturn':
+            return sensors
+    raise AssertionError('the strip never ended')
+
+
+def test_lawnmower_starts_with_the_strip_settings_and_the_sonar_led_swerve(runtime):
+    start_lawnmower(runtime, strips=3, strip_m=5.)
+    assert runtime.mode == 'test' and runtime.detour.lawn.strips == 3 and runtime.detour.s.route_m == 5.
+    assert runtime.detour.s.sonar_swerve is True
+
+
+def test_lawnmower_swerves_for_an_object_only_the_sonar_sees_and_ignores_the_120_cm_rule(runtime):
+    start_lawnmower(runtime)
+    out = drive(runtime, avoid_sensors(runtime, sonar_cm=140., vision_ready=True), cycles=3)
+    assert out[0] > 0 and out[1] != 0 and runtime.mode == 'test' and runtime.detour.phase == 'swerve'
+    assert 'strip 1/2' in runtime.test_result
+
+
+def test_lawnmower_stops_about_2_ft_from_a_pet(runtime):
+    start_lawnmower(runtime)
+    drive(runtime, avoid_sensors(runtime, sonar_cm=300., vision_ready=True, pets=dog(.8, closeness=.6)), cycles=3)
+    assert runtime.mode == 'test' and runtime.pet_seen is not None
+    near = avoid_sensors(runtime, sonar_cm=300., vision_ready=True, pets=dog(.8, closeness=.79))
+    assert drive(runtime, near) == (0, 0) and runtime.mode == 'off'
+    assert runtime.test_result.startswith('Passed: pet detected') and 'about 2 ft' in runtime.test_result
+
+
+def test_lawnmower_stops_at_once_for_a_pet_seen_during_a_u_turn(runtime):
+    start_lawnmower(runtime)
+    sensors = drive_to_the_u_turn(runtime)
+    assert runtime.mode == 'test'
+    sensors.update(pets=dog(.6, label='cat'))
+    assert drive(runtime, sensors) == (0, 0) and runtime.mode == 'off'
+    assert 'pet detected' in runtime.test_result and 'cat 60%' in runtime.test_result and 'uturn' in runtime.test_result
+
+
+def test_lawnmower_ends_with_no_pet_found_after_all_the_strips(runtime):
+    start_lawnmower(runtime, strips=1, strip_m=3.)
+    sensors = avoid_sensors(runtime, sonar_cm=None, vision_ready=True)
+    sensors['sonar_state'] = 'no_echo'
+    for _ in range(200):
+        drive(runtime, sensors)
+        if runtime.mode == 'off':
+            break
+    assert runtime.mode == 'off' and runtime.test_result.startswith('Ended: 1 strip(s)') and 'no pet found' in runtime.test_result
+
+
+def test_lawnmower_needs_a_fresh_gyro_and_camera(runtime):
+    start_lawnmower(runtime)
+    assert drive(runtime, avoid_sensors(runtime, sonar_cm=300., imu_ready=False, vision_ready=True)) == (0, 0)
+    assert 'fresh gyro' in runtime.test_result
+
+
+def test_lawnmower_logs_under_its_own_name_with_the_strip_settings(tmp_path):
+    import json
+    with patch.object(threading.Thread, 'start'):
+        runtime = Runtime(RoverIO())
+    runtime.test_log_dir = tmp_path
+    runtime.lawn_params = dict(strips=2, strip_m=3.)
+    start(runtime, 'lawnmower')
+    drive(runtime, avoid_sensors(runtime, sonar_cm=300., dog_confidence=0, vision_ready=True, pets=[]))
+    drive(runtime, avoid_sensors(runtime, sonar_cm=300., dog_confidence=.9, vision_ready=True, pets=dog(.9, closeness=.8)))
+    files = list(tmp_path.glob('*_lawnmower.json'))
+    assert len(files) == 1
+    record = json.loads(files[0].read_text())
+    assert record['result'].startswith('Passed: pet detected')
+    assert record['settings']['lawn_strips'] == 2 and record['settings']['route_m'] == 3.
+    assert record['samples'][-1]['strip'] == 1 and record['samples'][-1]['strips'] == 2

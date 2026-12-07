@@ -3,6 +3,7 @@ import math
 import time
 from dataclasses import asdict
 from paws_nav.detour import DetourCourse, DetourSettings
+from paws_nav.lawn_strips import LawnmowerCourse, LawnmowerSettings
 from paws_nav.obstacle_avoidance import ObstacleAvoider
 from paws_nav.ultrasonic import fresh_no_echo, sonar_stop_reason
 from frame_recorder import FrameRecorder
@@ -10,10 +11,11 @@ from run_logger import RunLogger
 
 MANUAL_THROTTLE_LIMIT = 0.15
 DRIVE_TEST_THROTTLE = 0.12
-AVOID_TESTS = ('demo', 'avoid', 'avoid-pet')
+AVOID_TESTS = ('demo', 'avoid', 'avoid-pet', 'lawnmower')
 # avoid-pet = the avoid test that also stops when a pet is seen. demo = the main demo test: exactly avoid-pet (sonar-led
 # swerve around obstacles, stop about 2 ft from a pet), under its own name so its logs are easy to find (*_demo.json).
-PET_TESTS = ('demo', 'avoid-pet')
+# lawnmower = the same detour and pet logic along several strips joined by U-turns (paws_nav/lawn_strips.py).
+PET_TESTS = ('demo', 'avoid-pet', 'lawnmower')
 PET_CONFIDENCE = .5  # a pet counts as detected at this confidence (the camera's own floor is 35%, so weaker detections are still logged)
 # avoid-pet: after the first sighting the rover keeps going until the pet is about 2 ft away, then stops.
 PET_KEEP_CONFIDENCE = .35  # once a pet has been seen, any detection this strong keeps it "in view"
@@ -31,6 +33,7 @@ def manual_throttle(target, previous):
 
 class DashboardTests:
     avoid_params = {}  # route_m, trigger_cm, stop_cm for the avoid test (rover_dashboard flags)
+    lawn_params = {}  # strips, strip_m for the lawnmower test (rover_dashboard flags)
     test_log_dir = None  # where run logs go; None = do not log
     run_log = None
     frame_recorder = None
@@ -45,8 +48,14 @@ class DashboardTests:
         settings = {}
         if name in AVOID_TESTS:
             params = dict(self.avoid_params)
-            self.detour = DetourCourse(DetourSettings(speed_mps=self.auto.speed, **params).validate())
-            settings = asdict(self.detour.s)
+            if name == 'lawnmower':
+                lawn = LawnmowerSettings(**self.lawn_params).validate()
+                params['route_m'] = lawn.strip_m
+                self.detour = LawnmowerCourse(DetourSettings(speed_mps=self.auto.speed, **params).validate(), lawn)
+                settings = dict(asdict(self.detour.s), **{'lawn_' + k: v for k, v in asdict(lawn).items()})
+            else:
+                self.detour = DetourCourse(DetourSettings(speed_mps=self.auto.speed, **params).validate())
+                settings = asdict(self.detour.s)
         self.run_log = None
         self.frame_recorder = None
         self.pet_seen = None
@@ -59,14 +68,6 @@ class DashboardTests:
         self.test_angles_seen = set()
         self.test_refused = 0
         self.test_tick = self.test_started
-        self.course = []
-        if name == 'box':
-            self.course = [(2., 0., 'Straight'), (1.5, -30., 'Left turn')] * 4
-        elif name.startswith('circuit'):
-            for strip in range(4):
-                self.course.append((3., 0., f'Strip {strip + 1}/4'))
-                if strip < 3:
-                    self.course.append((3., -30. if strip % 2 == 0 else 30., 'U-turn'))
 
     def obstacle_course_step(self, sensors, now):
         """One cycle of the drive-around-obstacle course (see paws_nav/detour.py)."""
@@ -116,7 +117,7 @@ class DashboardTests:
         phase = course.phase
         what = f"{seen.get('label', 'pet')} {seen.get('conf', 0):.0%}"
         closeness = seen.get('closeness')
-        if phase in ('swerve', 'pass'):
+        if phase in ('swerve', 'pass', 'uturn'):
             why = f'it was seen during the {phase}'
         elif closeness is not None and closeness >= PET_STOP_CLOSENESS:
             why = f'it is close (feet at {closeness:.0%} of the picture height, about 2 ft)'
@@ -184,15 +185,7 @@ class DashboardTests:
         elif self.test_name in PET_TESTS:
             reason = self.pet_step(sensors, elapsed)
             phase = self.detour.phase if reason else None
-        if reason is None and self.test_name in ('box', 'circuit', 'circuit-camera'):
-            for duration, angle, label in self.course:
-                if elapsed < duration:
-                    steering = angle
-                    break
-                elapsed -= duration
-            else:
-                reason = 'Passed: timed course complete'
-        elif reason is None and self.test_name not in AVOID_TESTS and elapsed >= (5 if self.test_name == 'straight' else 10):
+        if reason is None and self.test_name not in AVOID_TESTS and elapsed >= (5 if self.test_name == 'straight' else 10):
             reason = 'Passed: straight run complete' if self.test_name == 'straight' else 'Ended: target behavior not observed'
         clear_no_echo = fresh_no_echo(sensors)
         if reason is None:
@@ -205,13 +198,7 @@ class DashboardTests:
             elif self.test_name in AVOID_TESTS:
                 self.detour.sonar_hold = bool(self.pet_seen)  # a pet in view: walk up to it, do not swerve around it
                 reason, steering, phase = self.obstacle_course_step(sensors, time.monotonic())
-            elif self.test_name == 'circuit-camera' and camera and pet_detected:
-                self.test_result = 'Course paused: pet detected'
-                now = time.monotonic()
-                self.test_started += max(0., now - self.test_tick)
-                self.test_tick = now
-                return 0., 0.
-            elif self.test_name in ('pet', 'circuit-camera') + AVOID_TESTS and not camera and not clear_no_echo:
+            elif self.test_name in ('pet',) + AVOID_TESTS and not camera and not clear_no_echo:
                 reason = 'Failed: fresh camera detection required'
         self.test_tick = time.monotonic()
         motor = sensors.get('motor')
@@ -225,11 +212,13 @@ class DashboardTests:
             return 0., 0.
         front = 'no echo' if clear_no_echo else f'{distance:.0f} cm'
         if phase:
-            self.test_result = f'{phase}: {self.detour.y:.1f}/{self.detour.s.route_m:.0f} m estimated, front {front}'
+            strip = (f'strip {self.detour.strip_index + 1}/{self.detour.lawn.strips}, '
+                     if isinstance(self.detour, LawnmowerCourse) else '')
+            self.test_result = f'{phase}: {strip}{self.detour.y:.1f}/{self.detour.s.route_m:.0f} m estimated, front {front}'
             if self.pet_seen:
                 self.test_result += f" | pet in view: {self.pet_seen.get('label')} {self.pet_seen.get('conf', 0):.0%}"
         else:
-            self.test_result = f'{label if self.course else self.test_name}: {elapsed:.1f} s, front {front}'
+            self.test_result = f'{self.test_name}: {elapsed:.1f} s, front {front}'
         command = (manual_throttle(DRIVE_TEST_THROTTLE, self.previous_manual_throttle), steering)
         self.log_sample(sensors, command, phase)
         return command

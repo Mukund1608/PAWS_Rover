@@ -66,6 +66,7 @@ class DetourSettings:
     sonar_line_yaw_deg: float = 10.  # sonar-only swerves start only while pointing this close to the line direction...
     sonar_line_x_m: float = .25  # ...and this close to the line (an angled rover sees walls, not objects)
     sonar_end_margin_cm: float = 30.  # an echo farther than the end of the route plus this is the hall's end, not an obstacle
+    finish_grace_m: float = 0.  # lawnmower strips: past the route end, keep going this far to finish a detour in progress (0 = end at once)
     frozen_gyro_s: float = .8  # stop if all three gyro rates read exactly 0 this long while driving (a working gyro never does)
 
     def validate(self):
@@ -84,7 +85,7 @@ class DetourSettings:
             raise ValueError('Bad rejoin settings')
         if not (.3 <= self.return_check_m <= 3 and 5 <= self.return_yaw_deg <= 45 and .5 <= self.rejoin_check_m <= 5
                 and 0 < self.rejoin_gain_m < 1 and .2 <= self.blind_s <= 10 and 5 <= self.blind_yaw_deg <= 45
-                and .3 <= self.frozen_gyro_s <= 5):
+                and .3 <= self.frozen_gyro_s <= 5 and 0 <= self.finish_grace_m <= 10):
             raise ValueError('Bad return/rejoin/blind check settings')
         if not (isinstance(self.sonar_swerve, bool) and 2 <= self.sonar_confirm_cycles <= 10 and 0 < self.sonar_rise_cm <= 100
                 and 3 <= self.sonar_line_yaw_deg <= 20 and .05 <= self.sonar_line_x_m <= .5 and 0 <= self.sonar_end_margin_cm <= 200):
@@ -122,6 +123,7 @@ class DetourCourse:
         self.frozen_for = 0.  # seconds of driving with the gyro reading exactly zero on every axis
         self.rejoin_x0 = 0.  # |x| when the rejoin phase began
         self.events = []
+        self.route_complete = False  # the rover has reached the end of the route (the lawnmower starts its U-turn on this)
         self.last_range_cm = None
 
     # ---- helpers -------------------------------------------------------------------
@@ -215,7 +217,8 @@ class DetourCourse:
             return (f'Stopped: drifted {abs(self.x):.1f} m sideways of the line (limit {s.max_offset_m:.1f} m), '
                     f'phase {self.phase}'), 0., PHASE_TEXT[self.phase]
 
-        if self.y >= s.route_m:
+        if self.y >= s.route_m and (self.phase == FOLLOW or self.y >= s.route_m + s.finish_grace_m):
+            self.route_complete = True
             return self.finish(elapsed)
 
         range_cm = self.sonar_range(sensors)

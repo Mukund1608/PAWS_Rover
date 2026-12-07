@@ -14,6 +14,7 @@ NAV=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(NAV))
 from paws_nav.auto_search import AutoSearch, make_plan
 from paws_nav.detour import DetourSettings
+from paws_nav.lawn_strips import LawnmowerSettings
 from paws_nav.rover_limits import MAX_STEERING_DEG, MAX_THROTTLE, MIN_FORWARD_SONAR_CM
 from auto_io import DemoIO,HardwareIO
 from battery_telemetry import BatteryTelemetry
@@ -25,10 +26,11 @@ from paws_nav.ultrasonic import fresh_no_echo, path_obstacle, sonar_stop_reason
 MANUAL_REVERSE_LIMIT = 0.20
 
 class Runtime(DashboardTests):
-    def __init__(self,io,*,manual_without_sonar=False,imu_only_auto=False,open_loop_auto=False,obstacle_avoidance=False,battery=None,sightings=None,avoid_params=None,**calibration):
+    def __init__(self,io,*,manual_without_sonar=False,imu_only_auto=False,open_loop_auto=False,obstacle_avoidance=False,battery=None,sightings=None,avoid_params=None,lawn_params=None,**calibration):
         self.test_name = None
         self.test_result = "Select a test."
         self.avoid_params = dict(avoid_params or {})  # route_m, trigger_cm, stop_cm for the avoid test
+        self.lawn_params = dict(lawn_params or {})  # strips, strip_m for the lawnmower test
         self.test_log_dir = NAV / 'test_runs'  # run records; only real-rover runs are written
         self.battery = battery
         self.sightings = sightings
@@ -89,7 +91,7 @@ class Runtime(DashboardTests):
             if self.pump_requested and action in ('start','manual','test'):raise ValueError('Release pump before driving')
             if action == 'test':
                 name = data.get('test')
-                if self.mode != 'off' or name not in ('preflight', 'straight', 'pet', 'demo', 'avoid', 'avoid-pet', 'circuit-camera'):
+                if self.mode != 'off' or name not in ('preflight', 'straight', 'pet', 'demo', 'avoid', 'avoid-pet', 'lawnmower'):
                     raise ValueError('Stop the rover and select a test')
                 self.mode = 'test'
                 self.owner = owner
@@ -287,16 +289,19 @@ def main():
     p.add_argument('--no-sonar-swerve',action='store_true',help='Avoid tests: only swerve when the camera confirms an object (the old behaviour). Default: the sonar alone can start the swerve')
     p.add_argument('--avoid-clearance-m',type=float,default=.6,help='Avoid test: how far sideways to swerve to clear the obstacle (default 0.6; 0.5 for an 8 ft hallway)')
     p.add_argument('--avoid-max-offset-m',type=float,default=1.5,help='Avoid test: stop if this far sideways of the line (default 1.5; 1.1 for an 8 ft hallway)')
+    p.add_argument('--lawn-strips',type=int,default=4,help='Lawnmower test: number of strips (default 4)')
+    p.add_argument('--lawn-strip-m',type=float,default=6.,help='Lawnmower test: length of each strip in metres (default 6; needs room for a detour)')
     p.add_argument('--frame-every',type=int,default=1,help='Save every Nth camera frame with each logged test run, for data collection (default 1 = every frame, 0 = off)')
     p.add_argument('--wheelbase-m',type=float,default=.3);p.add_argument('--wheel-angle-deg',type=float,default=20)
     args=p.parse_args()
     avoid_params=dict(route_m=args.route_m,trigger_cm=args.avoid_trigger_cm,stop_cm=args.avoid_stop_cm,clearance_m=args.avoid_clearance_m,max_offset_m=args.avoid_max_offset_m,force_side={'auto':0,'left':-1,'right':1}[args.avoid_side],sonar_swerve=not args.no_sonar_swerve)
-    try:DetourSettings(speed_mps=args.speed_mps,**avoid_params).validate()
+    lawn_params=dict(strips=args.lawn_strips,strip_m=args.lawn_strip_m)
+    try:DetourSettings(speed_mps=args.speed_mps,**avoid_params).validate();LawnmowerSettings(**lawn_params).validate()
     except ValueError as e:p.error(str(e))
     print(f"Avoid test: route {args.route_m:.0f} m, swerve at {args.avoid_trigger_cm:.0f} cm, stop at {args.avoid_stop_cm:.0f} cm, speed {args.speed_mps} m/s, side {args.avoid_side}, swerve {args.avoid_clearance_m} m out, sideways limit {args.avoid_max_offset_m} m, {'camera-confirmed' if args.no_sonar_swerve else 'sonar-led'} swerve",flush=True)
     battery = BatteryTelemetry() if args.hardware else None
     sightings = Sightings(Path.home() / '.local/share/paws-rover/sightings.sqlite3') if args.hardware else None
-    runtime=Runtime(HardwareIO() if args.hardware else DemoIO(),manual_without_sonar=args.manual_without_sonar and args.hardware,imu_only_auto=args.imu_only_auto and args.hardware,open_loop_auto=args.open_loop_auto and args.hardware,obstacle_avoidance=args.obstacle_avoidance,speed_mps=args.speed_mps,avoid_params=avoid_params,heading_trial=args.heading_trial,wheelbase_m=args.wheelbase_m,wheel_angle_deg=args.wheel_angle_deg,battery=battery,sightings=sightings)
+    runtime=Runtime(HardwareIO() if args.hardware else DemoIO(),manual_without_sonar=args.manual_without_sonar and args.hardware,imu_only_auto=args.imu_only_auto and args.hardware,open_loop_auto=args.open_loop_auto and args.hardware,obstacle_avoidance=args.obstacle_avoidance,speed_mps=args.speed_mps,avoid_params=avoid_params,lawn_params=lawn_params,heading_trial=args.heading_trial,wheelbase_m=args.wheelbase_m,wheel_angle_deg=args.wheel_angle_deg,battery=battery,sightings=sightings)
     runtime.record_frames_every=args.frame_every
     server=ThreadingHTTPServer((args.host,args.port),handler(runtime))
     print(f"PAWS {'HARDWARE — motors require explicit Start' if args.hardware else 'DEMO — no hardware access'} on http://localhost:{args.port}",flush=True)
