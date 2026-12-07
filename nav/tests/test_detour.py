@@ -175,8 +175,8 @@ def test_no_echo_means_the_camera_alone_never_starts_a_swerve():
     assert all(row[4] in ('Following original line', '') for row in sim.trace)
 
 
-def test_object_only_the_sonar_sees_is_not_swerved_around_but_stops_at_60_cm():
-    sim = Sim([Box(0, 3.0, visible=False)], wall_y=12.).run()
+def test_with_the_sonar_led_swerve_off_an_object_only_the_sonar_sees_stops_at_60_cm():
+    sim = Sim([Box(0, 3.0, visible=False)], DetourSettings(sonar_swerve=False), wall_y=12.).run()
     assert sim.result.startswith('Stopped:') and 'too close to swerve' in sim.result
     assert sim.course.detours == 0
 
@@ -252,6 +252,100 @@ def test_a_gyro_that_shows_any_noise_or_a_stationary_rover_is_not_stopped():
         assert course.step(dict(base, gyro_dps=[0., 0., 0.]), 10 + i * .1, .1, True)[0] is None
     assert course.step(dict(base, gyro_dps=[.06, 0., 0.]), 11., .1, True)[0] is None and course.frozen_for == 0.
     assert course.step(dict(base, gyro_dps=None), 11.1, .1, True)[0] is None  # no rates at all is the 'imu_ready' rule's job
+
+
+# ---- sonar-led swerve (the sonar alone can start the swerve; on by default, sonar_swerve=False gives the old camera-confirmed behaviour) ----
+
+SONAR_LED = DetourSettings(sonar_swerve=True)
+
+
+def test_the_sonar_alone_swerves_around_an_object_the_camera_cannot_see():
+    sim = Sim([Box(0, 3.0, visible=False)], SONAR_LED, wall_y=12.).run()
+    assert sim.result.startswith('Passed'), (sim.result, sim.trace[-5:])
+    assert sim.min_gap > .05 and sim.course.detours == 1 and abs(sim.px) <= .3
+    assert any('by sonar alone' in text for _, text in sim.course.events)
+
+
+def test_the_sonar_led_swerve_starts_near_the_trigger_distance():
+    sim = Sim([Box(0, 3.0, visible=False)], SONAR_LED, wall_y=12.).run()
+    first = next(text for _, text in sim.course.events if text.startswith('swerve:'))
+    metres = int(first.split(' at ')[1].split(' cm')[0])
+    assert 120 <= metres <= 150, first
+
+
+def test_the_sonar_led_swerve_is_on_by_default():
+    assert DetourSettings().sonar_swerve is True
+
+
+def test_a_camera_visible_chair_is_handled_the_same_with_the_setting_on():
+    on = Sim([Box(0, 3.0)], SONAR_LED, wall_y=12.).run()
+    off = Sim([Box(0, 3.0)], DetourSettings(sonar_swerve=False), wall_y=12.).run()
+    assert on.result.startswith('Passed') and off.result.startswith('Passed')
+    assert on.min_gap > .05 and on.course.detours == off.course.detours == 1
+    first = lambda sim: next(row for row in sim.trace if row[4].startswith('Swerving'))[0]
+    assert first(on) <= first(off)  # never later than the camera-confirmed swerve
+
+
+def test_the_end_of_the_hall_is_not_an_obstacle():
+    sim = Sim([], SONAR_LED, wall_y=11.5).run()  # an end wall 1.5 m beyond the end of the 10 m route
+    assert sim.course.detours == 0 and sim.result.startswith('Ended:') and 'no obstacle was met' in sim.result
+
+
+def test_an_empty_hall_with_no_wall_in_range_is_not_swerved_around():
+    sim = Sim([], SONAR_LED, wall_y=40.).run()
+    assert sim.course.detours == 0 and 'no obstacle was met' in sim.result
+
+
+def course_step(course, t, cm, yaw=100., x_yaw_origin=100.):
+    sensors = dict(imu_ready=True, vision_ready=True, yaw_deg=yaw, sonar_cm=cm, sonar_state='range', obstacles=[])
+    return course.step(sensors, t, .1, True)
+
+
+def test_a_spurious_echo_resets_the_count_and_it_takes_three_steady_readings():
+    course = DetourCourse(SONAR_LED)
+    course_step(course, 0., 400.)  # sets the heading origin
+    for i, cm in enumerate((140, 100, 140)):  # 100 -> 140 jumps up by 40: not steady
+        course_step(course, .1 * (i + 1), cm)
+        assert course.phase == 'follow'
+    for i, cm in enumerate((139, 138)):
+        course_step(course, .4 + .1 * i, cm)
+        assert course.phase == 'follow'  # two steady readings after the spike are still not enough
+    course_step(course, .6, 137)
+    assert course.phase == 'swerve' and course.detours == 1
+
+
+def test_an_angled_rover_does_not_start_a_sonar_only_swerve():
+    course = DetourCourse(SONAR_LED)
+    course_step(course, 0., 400.)
+    for i in range(8):
+        course_step(course, .1 * (i + 1), 140, yaw=100. + 30.)  # 30 degrees off the line: it sees a wall, not an object
+    assert course.phase == 'follow' and course.detours == 0
+
+
+def test_a_pet_in_view_holds_the_sonar_swerve():
+    course = DetourCourse(SONAR_LED)
+    course.sonar_hold = True
+    course_step(course, 0., 400.)
+    for i in range(8):
+        course_step(course, .1 * (i + 1), 140)
+    assert course.phase == 'follow' and course.detours == 0
+    course.sonar_hold = False
+    for i in range(4):
+        course_step(course, 1. + .1 * i, 138)
+    assert course.phase == 'swerve'
+
+
+def test_the_hallway_setup_works_with_the_sonar_led_swerve():
+    sim = Sim([Box(0, 3.0, visible=False)], DetourSettings(sonar_swerve=True, **HALLWAY), wall_y=12.).run()
+    assert sim.result.startswith('Passed'), (sim.result, sim.trace[-5:])
+    assert max(abs(row[1]) for row in sim.trace) <= 1.1 and sim.min_gap > .05
+
+
+@pytest.mark.parametrize('changes', [dict(sonar_confirm_cycles=1), dict(sonar_rise_cm=0), dict(sonar_line_x_m=1.),
+                                     dict(sonar_line_yaw_deg=1), dict(sonar_end_margin_cm=-1), dict(sonar_swerve=1)])
+def test_bad_sonar_swerve_settings_are_rejected(changes):
+    with pytest.raises(ValueError):
+        DetourSettings(**changes).validate()
 
 
 # ---- stop-if-it-is-not-working checks ----------------------------------------------------

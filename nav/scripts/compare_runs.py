@@ -155,7 +155,7 @@ def main(argv):
     show_phases = '--phases' in argv
     args = [a for a in argv if not a.startswith('--')]
     folder = Path(args[0]) if args else Path(__file__).resolve().parents[1] / 'test_runs'
-    files = sorted(folder.glob('*_avoid*.json'))
+    files = sorted(set(folder.glob('*_avoid*.json')) | set(folder.glob('*_demo.json')))
     if not files:
         print(f'No avoid runs found in {folder}')
         return 1

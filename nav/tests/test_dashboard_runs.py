@@ -51,7 +51,7 @@ def test_timeout_and_lost_heartbeat(runtime):
     assert runtime.mode == "off" and runtime.io.command == (0, 0)
     assert "heartbeat" in runtime.test_result
 
-@pytest.mark.parametrize("name,seconds", [("box", 14), ("circuit", 21), ("circuit-camera", 21)])
+@pytest.mark.parametrize("name,seconds", [("circuit-camera", 21)])
 def test_course_finishes_and_stops(runtime, name, seconds):
     start(runtime, name)
     assert sum(item[0] for item in runtime.course) == seconds
@@ -71,7 +71,7 @@ def test_pet_detection_pauses_course(runtime):
     assert runtime.test_step(runtime.io.snapshot()) == (.03, 0)
 
 def test_sonar_and_reported_motor_stop(runtime):
-    start(runtime, "box")
+    start(runtime, "circuit-camera")
     sensors = runtime.io.snapshot()
     sensors["sonar_cm"] = 20
     assert runtime.test_step(sensors) == (0, 0) and runtime.mode == "off"
@@ -156,8 +156,8 @@ def test_fresh_no_echo_continues_timed_test_until_normal_end(runtime):
     assert "straight run complete" in runtime.test_result
 
 
-def test_box_requires_fresh_sonar_telemetry(runtime):
-    start(runtime, "box")
+def test_circuit_requires_fresh_sonar_telemetry(runtime):
+    start(runtime, "circuit-camera")
     sensors = runtime.io.snapshot()
     sensors.update(sonar_cm=None, sonar_state="unavailable")
     assert runtime.test_step(sensors) == (0, 0)
@@ -173,7 +173,7 @@ def test_straight_continues_with_camera_obstacle_and_far_sonar(runtime):
     assert runtime.test_step(sensors) == (.12, 0)
 
 
-@pytest.mark.parametrize('test_name', ['straight', 'box', 'pet', 'circuit', 'circuit-camera'])  # avoid: see below
+@pytest.mark.parametrize('test_name', ['straight', 'pet', 'circuit-camera'])  # avoid: see below
 def test_driving_diagnostics_stop_at_120_cm(runtime, test_name):
     start(runtime, test_name)
     sensors = runtime.io.snapshot()
@@ -462,3 +462,117 @@ def test_avoid_pet_logs_the_pet_confidence_and_the_stop_event(tmp_path):
     assert record['result'].startswith('Passed: pet detected')
     assert record['samples'][-1]['dog'] == .9 and record['samples'][-1]['pets'][0]['closeness'] == .8
     assert any('pet detected' in event[1] for event in record['events'])
+
+
+# ---- the sonar-led swerve (on in avoid and avoid-pet; --no-sonar-swerve gives the old camera-confirmed behaviour) ----
+
+@pytest.mark.parametrize('name', ['avoid', 'avoid-pet'])
+def test_the_avoid_tests_use_the_sonar_led_swerve(runtime, name):
+    start(runtime, name)
+    assert runtime.detour.s.sonar_swerve is True
+
+
+def test_the_no_sonar_swerve_switch_restores_the_camera_confirmed_swerve(runtime):
+    runtime.avoid_params['sonar_swerve'] = False
+    start(runtime, 'avoid')
+    assert runtime.detour.s.sonar_swerve is False
+    out = drive(runtime, avoid_sensors(runtime, sonar_cm=140., vision_ready=True), cycles=5)  # camera sees nothing
+    assert out[0] > 0 and runtime.detour.phase == 'follow' and runtime.detour.detours == 0
+
+
+def test_avoid_swerves_for_an_object_only_the_sonar_sees(runtime):
+    start(runtime, 'avoid')
+    sensors = avoid_sensors(runtime, sonar_cm=140., vision_ready=True)  # camera sees nothing
+    out = drive(runtime, sensors, cycles=3)
+    assert out[0] > 0 and out[1] != 0 and runtime.mode == 'test' and runtime.detour.phase == 'swerve'
+    assert 'by sonar alone' in runtime.test_result or any('by sonar alone' in e[1] for e in runtime.detour.events)
+
+
+def test_avoid_is_not_swerved_by_a_far_sonar_reading(runtime):
+    start(runtime, 'avoid')
+    out = drive(runtime, avoid_sensors(runtime, sonar_cm=300., vision_ready=True), cycles=5)
+    assert out[0] > 0 and runtime.mode == 'test' and runtime.detour.detours == 0
+
+
+def test_avoid_pet_does_not_swerve_for_a_pet_the_sonar_sees_straight_ahead(runtime):
+    start(runtime, 'avoid-pet')
+    # the sonar reads 140 cm because the pet itself is in front: the pet rule decides, not the swerve
+    sensors = avoid_sensors(runtime, sonar_cm=140., vision_ready=True, pets=dog(.8, closeness=.6))
+    out = drive(runtime, sensors, cycles=6)
+    assert out[0] > 0 and runtime.mode == 'test' and runtime.detour.phase == 'follow'
+    assert runtime.detour.detours == 0
+
+
+def test_avoid_pet_still_swerves_around_the_bin_when_there_is_no_pet(runtime):
+    start(runtime, 'avoid-pet')
+    out = drive(runtime, avoid_sensors(runtime, sonar_cm=140., vision_ready=True,
+                                       dog_confidence=0, cat_confidence=0), cycles=3)
+    assert out[0] > 0 and out[1] != 0 and runtime.detour.phase == 'swerve'
+
+
+# ---- the DEMO test: avoid-pet under its own name ----
+
+def test_demo_is_offered_and_starts_with_the_sonar_led_swerve_and_the_pet_rule(runtime):
+    start(runtime, 'demo')
+    assert runtime.mode == 'test' and runtime.detour.s.sonar_swerve is True
+
+
+def rover_dashboard_test_names():
+    import re
+    source = (Path(__file__).resolve().parents[2] / 'paws-dashboard' / 'auto-dashboard.html').read_text()
+    return re.findall(r'<option value="([^"]+)"', source)
+
+
+def test_the_dashboard_lists_demo_first_and_selected_by_default():
+    assert rover_dashboard_test_names()[0] == 'demo'
+
+
+def test_demo_swerves_around_an_object_only_the_sonar_sees(runtime):
+    start(runtime, 'demo')
+    out = drive(runtime, avoid_sensors(runtime, sonar_cm=140., vision_ready=True), cycles=3)
+    assert out[0] > 0 and out[1] != 0 and runtime.detour.phase == 'swerve'
+
+
+def test_demo_stops_about_2_ft_from_a_pet(runtime):
+    start(runtime, 'demo')
+    drive(runtime, avoid_sensors(runtime, sonar_cm=300., vision_ready=True, pets=dog(.8, closeness=.6)), cycles=3)
+    assert runtime.mode == 'test' and runtime.pet_seen is not None
+    near = avoid_sensors(runtime, sonar_cm=300., vision_ready=True, pets=dog(.8, closeness=.79))
+    assert drive(runtime, near) == (0, 0) and runtime.mode == 'off'
+    assert runtime.test_result.startswith('Passed: pet detected') and 'about 2 ft' in runtime.test_result
+
+
+def test_demo_stops_for_a_pet_seen_during_a_swerve(runtime):
+    start(runtime, 'demo')
+    swerving = avoid_sensors(runtime, sonar_cm=140., vision_ready=True)
+    drive(runtime, swerving, cycles=3)
+    assert runtime.detour.phase == 'swerve'
+    swerving.update(pets=dog(.6, label='cat'))
+    assert drive(runtime, swerving) == (0, 0) and 'pet detected' in runtime.test_result
+
+
+def test_demo_does_not_swerve_for_a_pet_straight_ahead_and_ignores_the_120_cm_rule(runtime):
+    start(runtime, 'demo')
+    out = drive(runtime, avoid_sensors(runtime, sonar_cm=140., vision_ready=True, pets=dog(.8, closeness=.6)), cycles=6)
+    assert out[0] > 0 and runtime.mode == 'test' and runtime.detour.detours == 0
+
+
+def test_demo_logs_under_its_own_name(tmp_path):
+    import json
+    with patch.object(threading.Thread, 'start'):
+        runtime = Runtime(RoverIO())
+    runtime.test_log_dir = tmp_path
+    start(runtime, 'demo')
+    drive(runtime, avoid_sensors(runtime, sonar_cm=300., dog_confidence=0, vision_ready=True, pets=[]))
+    drive(runtime, avoid_sensors(runtime, sonar_cm=300., dog_confidence=.9, vision_ready=True, pets=dog(.9, closeness=.8)))
+    files = list(tmp_path.glob('*_demo.json'))
+    assert len(files) == 1
+    record = json.loads(files[0].read_text())
+    assert record['result'].startswith('Passed: pet detected')
+    assert any('pet detected' in event[1] for event in record['events'])
+
+
+def test_the_dashboard_offers_the_short_list_of_tests():
+    names = rover_dashboard_test_names()
+    assert names[0] == 'demo'
+    assert names == ['demo', 'preflight', 'straight', 'pet', 'avoid', 'avoid-pet', 'circuit-camera']

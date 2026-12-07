@@ -10,7 +10,10 @@ from run_logger import RunLogger
 
 MANUAL_THROTTLE_LIMIT = 0.15
 DRIVE_TEST_THROTTLE = 0.12
-AVOID_TESTS = ('avoid', 'avoid-pet')  # avoid-pet = the avoid test that also stops when a pet is seen
+AVOID_TESTS = ('demo', 'avoid', 'avoid-pet')
+# avoid-pet = the avoid test that also stops when a pet is seen. demo = the main demo test: exactly avoid-pet (sonar-led
+# swerve around obstacles, stop about 2 ft from a pet), under its own name so its logs are easy to find (*_demo.json).
+PET_TESTS = ('demo', 'avoid-pet')
 PET_CONFIDENCE = .5  # a pet counts as detected at this confidence (the camera's own floor is 35%, so weaker detections are still logged)
 # avoid-pet: after the first sighting the rover keeps going until the pet is about 2 ft away, then stops.
 PET_KEEP_CONFIDENCE = .35  # once a pet has been seen, any detection this strong keeps it "in view"
@@ -41,7 +44,8 @@ class DashboardTests:
         self.detour = None
         settings = {}
         if name in AVOID_TESTS:
-            self.detour = DetourCourse(DetourSettings(speed_mps=self.auto.speed, **self.avoid_params).validate())
+            params = dict(self.avoid_params)
+            self.detour = DetourCourse(DetourSettings(speed_mps=self.auto.speed, **params).validate())
             settings = asdict(self.detour.s)
         self.run_log = None
         self.frame_recorder = None
@@ -177,7 +181,7 @@ class DashboardTests:
                       if len(self.test_angles_seen) == 3 else 'Failed: missing steering acknowledgement')
         elif self.test_name == 'pet' and camera and pet_detected:
             reason = 'Passed: pet detected, stopped'
-        elif self.test_name == 'avoid-pet':
+        elif self.test_name in PET_TESTS:
             reason = self.pet_step(sensors, elapsed)
             phase = self.detour.phase if reason else None
         if reason is None and self.test_name in ('box', 'circuit', 'circuit-camera'):
@@ -199,6 +203,7 @@ class DashboardTests:
             elif not clear_no_echo and (distance is None or not 2 <= distance <= 400):
                 reason = 'Stopped: front sonar data unavailable'
             elif self.test_name in AVOID_TESTS:
+                self.detour.sonar_hold = bool(self.pet_seen)  # a pet in view: walk up to it, do not swerve around it
                 reason, steering, phase = self.obstacle_course_step(sensors, time.monotonic())
             elif self.test_name == 'circuit-camera' and camera and pet_detected:
                 self.test_result = 'Course paused: pet detected'

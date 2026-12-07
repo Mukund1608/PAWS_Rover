@@ -176,6 +176,27 @@ The result reads like `Passed: pet detected (dog 67%), stopped because it is clo
 
 What to look for: a run with only chairs should behave like `avoid` (swerve, rejoin, finish, no pet message); a run with a pet should stop about 2 ft away with the pet message.
 
+## The DEMO test (`demo`)
+
+The main test for demo day, first in the dashboard dropdown ("DEMO: straight line test"); the older tests sit under "Other tests". It is exactly `avoid-pet` (below) under its own name: it drives the straight route, swerves around obstacles with the sonar-led swerve, rejoins the line, and stops with `Passed: pet detected (...)` about 2 ft from a dog or cat (50% confidence or more). Logs are saved as `*_demo.json` (and `*_demo_frames/`). `avoid` (no pet rule) and `avoid-pet` still exist and behave identically.
+
+## Sonar-led swerve (standard in `avoid` and `avoid-pet`)
+
+Why: the camera model has no "recycling bin" class, so in the Dec 5 runs the swerve only started when it happened to call the bin a "dining table". The sonar reliably sees the bin, so **the sonar alone starts the swerve**. It was first tried as separate `avoid-sonar` tests; after the hallway runs (Dec 7) it replaced the camera-confirmed trigger in both tests.
+
+In the follow phase, if the sonar reads 150 cm or less for **3 cycles in a row** (about 0.3 s) the swerve starts even though the camera sees nothing in the path. If the camera does see the object it still starts the swerve as before (the sonar rule can only start it earlier, never later) and still picks the side; with nothing seen it swerves right (the hallway setting forces right anyway). A reading counts only when all of these hold, to keep walls and noise from triggering it:
+
+- the rover is within 10 degrees of the route heading and within 25 cm of the line (a sonar pointing at a side wall is not an object);
+- the reading is not an end wall: it is inside the remaining route length plus 30 cm;
+- it did not jump up by more than 25 cm since the last cycle (a spurious short echo);
+- no pet is in view (`avoid-pet`): the sonar would read the pet itself, and the pet rule decides instead.
+
+All the existing fail-safes (heading not returning, not rejoining, drifted sideways, sonar blind, gyro frozen, 50 cm backstop) apply unchanged. The swerve event reads `by sonar alone, the camera sees nothing in the path` when the camera did not take part.
+
+**Switch back.** Add `--no-sonar-swerve` to the dashboard's start-up flags to get the old camera-confirmed trigger (the start-up line then says `camera-confirmed swerve`), or roll the Pi back to release `avoid-d723e27`.
+
+**Known limits.** Soft or angled objects can give no echo, and the single narrow beam can miss an object that is off to one side. A wall corner or pillar can read as an object, so check an empty-hall run after changing the route or the hallway. In the 8 ft hall start about 20 cm left of centre so the right swerve does not pin the rover against the wall.
+
 ## Assumptions to check on the rover
 
 - Speed 0.55 m/s at 0.12 throttle (from one straight test; the estimate of position depends on it).

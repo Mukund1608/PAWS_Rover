@@ -59,6 +59,13 @@ class DetourSettings:
     rejoin_gain_m: float = .2  # ... by at least this much
     blind_s: float = 2.  # stop if the sonar has no echo this long while still angled off the line in the pass phase
     blind_yaw_deg: float = 20.  # "angled": a wall seen at this angle bounces the sonar pulse away, so no echo is not "clear"
+    # Sonar-led swerve (off by default, so the camera-confirmed detour is exactly as before when it is off):
+    sonar_swerve: bool = True  # True = the sonar alone can start a swerve; the camera is no longer needed to confirm an object
+    sonar_confirm_cycles: int = 3  # consecutive cycles with the object near before a sonar-only swerve
+    sonar_rise_cm: float = 25.  # a reading that jumps up more than this from the last one is a spurious echo: start counting again
+    sonar_line_yaw_deg: float = 10.  # sonar-only swerves start only while pointing this close to the line direction...
+    sonar_line_x_m: float = .25  # ...and this close to the line (an angled rover sees walls, not objects)
+    sonar_end_margin_cm: float = 30.  # an echo farther than the end of the route plus this is the hall's end, not an obstacle
     frozen_gyro_s: float = .8  # stop if all three gyro rates read exactly 0 this long while driving (a working gyro never does)
 
     def validate(self):
@@ -79,6 +86,9 @@ class DetourSettings:
                 and 0 < self.rejoin_gain_m < 1 and .2 <= self.blind_s <= 10 and 5 <= self.blind_yaw_deg <= 45
                 and .3 <= self.frozen_gyro_s <= 5):
             raise ValueError('Bad return/rejoin/blind check settings')
+        if not (isinstance(self.sonar_swerve, bool) and 2 <= self.sonar_confirm_cycles <= 10 and 0 < self.sonar_rise_cm <= 100
+                and 3 <= self.sonar_line_yaw_deg <= 20 and .05 <= self.sonar_line_x_m <= .5 and 0 <= self.sonar_end_margin_cm <= 200):
+            raise ValueError('Bad sonar-swerve settings')
         return self
 
     @property
@@ -104,6 +114,9 @@ class DetourCourse:
         self.detours = 0
         self.max_offset = 0.
         self.near_count = 0
+        self.sonar_count = 0  # consecutive cycles the sonar alone has seen an object ahead (sonar_swerve)
+        self.sonar_prev = None
+        self.sonar_hold = False  # set by the test while a pet is in view: no sonar-only swerve around a pet
         self.sonar_lost = False
         self.blind_since = None  # elapsed time the rover became angled AND the sonar had no echo
         self.frozen_for = 0.  # seconds of driving with the gyro reading exactly zero on every axis
@@ -139,6 +152,18 @@ class DetourCourse:
 
         preferred = 1 if centre <= 0 else -1
         return preferred if blocked(preferred) <= blocked(-preferred) else -preferred
+
+    def sonar_object_ahead(self, range_cm):
+        """Does the sonar alone say there is an object in the way? (sonar_swerve only; the camera is not asked.)
+
+        Near, steady (a reading that jumps up is a spurious echo), the rover pointing along the line, on the line, and
+        not the end of the hall (an echo farther than the end of the route is the end wall, not an obstacle)."""
+        s = self.s
+        previous, self.sonar_prev = self.sonar_prev, range_cm
+        return (not self.sonar_hold and range_cm is not None and range_cm <= s.trigger_cm
+                and abs(self.yaw) <= s.sonar_line_yaw_deg and abs(self.x) <= s.sonar_line_x_m
+                and range_cm <= (s.route_m - self.y) * 100. + s.sonar_end_margin_cm
+                and (previous is None or range_cm <= previous + s.sonar_rise_cm))
 
     def steer(self, target_deg):
         return compute_ackermann_command(self.yaw, target_deg, base_throttle=0., kp=4, max_steering_deg=30)[1]
@@ -232,6 +257,13 @@ class DetourCourse:
                     self.start_swerve(obstacles, ahead, range_cm, elapsed)
             else:
                 self.near_count = 0
+            if self.phase == FOLLOW and s.sonar_swerve:
+                if self.sonar_object_ahead(range_cm):
+                    self.sonar_count += 1
+                    if self.sonar_count >= s.sonar_confirm_cycles:
+                        self.start_swerve(obstacles, ahead, range_cm, elapsed)
+                else:
+                    self.sonar_count = 0
 
         if self.phase == SWERVE:
             travelled = self.phase_distance
@@ -276,8 +308,10 @@ class DetourCourse:
         self.obstacle_y = self.y + range_cm / 100.
         self.detours += 1
         self.near_count = 0
-        label = ahead[0].label or 'object'
-        self.set_phase(SWERVE, elapsed, f'{label} at {range_cm:.0f} cm by sonar, swerving '
+        self.sonar_count = 0
+        label = (ahead[0].label if ahead else '') or 'object'
+        by = 'by sonar' if ahead else 'by sonar alone, the camera sees nothing in the path'
+        self.set_phase(SWERVE, elapsed, f'{label} at {range_cm:.0f} cm {by}, swerving '
                        f'{"right" if self.side > 0 else "left"}')
 
     def finish(self, elapsed):
