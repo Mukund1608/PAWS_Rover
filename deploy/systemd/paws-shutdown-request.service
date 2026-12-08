@@ -1,0 +1,13 @@
+[Unit]
+Description=PAWS STM32 shutdown request handler
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /usr/local/libexec/paws-shutdown-request.py
+StateDirectory=paws-shutdown
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
