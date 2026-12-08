@@ -1,7 +1,0 @@
-numpy>=1.24,<3
-pyserial>=3.5,<4
-Pillow>=10
-torch==2.9.1
-torchvision==0.24.1
-ultralytics==8.3.230
-# Picamera2/libcamera are Raspberry Pi OS apt packages (use system site packages).
