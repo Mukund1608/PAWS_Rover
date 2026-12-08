@@ -1,0 +1,130 @@
+"""Dashboard test sequences driven by the shared control loop."""
+import math
+import time
+from dataclasses import asdict
+from paws_nav.detour import DetourCourse, DetourSettings
+from paws_nav.ultrasonic import fresh_no_echo, sonar_stop_reason
+from run_logger import RunLogger
+
+DRIVE_TEST_THROTTLE = 0.12
+MANUAL_THROTTLE_STEP = 0.03  # Per 100 ms control cycle.
+
+def manual_throttle(target, previous):
+    if target * previous < 0:
+        return 0.0
+    if abs(target) <= abs(previous):
+        return target
+    return math.copysign(min(abs(target), abs(previous) + MANUAL_THROTTLE_STEP), target)
+
+class DashboardTests:
+    avoid_params = {}  # route_m, trigger_cm, stop_cm for the avoid test (rover_dashboard flags)
+    test_log_dir = None  # where run logs go; None = do not log
+    run_log = None
+
+    def begin_test(self, name):
+        self.test_name = name
+        self.test_result = 'Checking sensors'
+        self.detour = None
+        settings = {}
+        if name == 'avoid':
+            self.detour = DetourCourse(DetourSettings(speed_mps=self.auto.speed, **self.avoid_params).validate())
+            settings = asdict(self.detour.s)
+        self.run_log = None
+        if self.test_log_dir is not None and not getattr(self.io, 'demo', False):
+            course = self.detour
+            self.run_log = RunLogger(self.test_log_dir, name, settings,
+                                     live=(lambda: (list(course.events), dict(max_offset_m=round(course.max_offset, 2)))) if course else None)
+        self.test_angles_seen = set()
+        self.test_refused = 0
+        self.test_tick = self.test_started
+
+    def obstacle_course_step(self, sensors, now):
+        """One cycle of the drive-around-obstacle course (see paws_nav/detour.py)."""
+        motor = self.io.command if self.io.demo else sensors.get('motor')
+        moving = bool(motor and motor[0] >= DRIVE_TEST_THROTTLE)
+        return self.detour.step(sensors, now - self.test_started, now - self.test_tick, moving)
+
+    def log_sample(self, sensors, command, phase, *, checkpoint=True):
+        if not self.run_log:
+            return
+        fields = dict(sonar_state=sensors.get('sonar_state'), sonar_cm=sensors.get('sonar_cm'),
+                      motor=sensors.get('motor'), yaw_deg=sensors.get('yaw_deg'), cmd=list(command), phase=phase,
+                      ground_age_s=sensors.get('ground_age_s'), ground_inference_s=sensors.get('ground_inference_s'),
+                      gyro_dps=sensors.get('gyro_dps'), accel=sensors.get('accel_mps2'), imu_ready=sensors.get('imu_ready'),
+                      camera=[[o.label, round(o.left_deg, 1), round(o.right_deg, 1), round(o.closeness, 2)]
+                              for o in sensors.get('obstacles', []) or []])
+        if self.detour:
+            fields.update(self.detour.snapshot())
+        self.run_log.sample(time.monotonic() - self.test_started, checkpoint=checkpoint, **fields)
+
+    def end_test_log(self, reason):
+        """Save the run record (once). Called whenever a test ends, however it ends."""
+        log, self.run_log = self.run_log, None
+        if log:
+            course = self.detour
+            log.finish(reason, events=course.events if course else None,
+                       extra=dict(max_offset_m=round(course.max_offset, 2)) if course else None)
+
+    def test_step(self, sensors):
+        elapsed = time.monotonic() - self.test_started
+        distance = sensors.get('sonar_cm')
+        camera = sensors.get('vision_ready')
+        pet_detected = max(sensors.get('dog_confidence', 0), sensors.get('cat_confidence', 0)) >= .35
+        phase = None
+        reason = None
+        steering = 0.0
+        if not sensors.get('connected'):
+            reason = 'Failed: ESP32 disconnected'
+        elif self.test_name == 'preflight':
+            sonar = 'no echo' if sensors.get('sonar_state') == 'no_echo' else (
+                f'{distance:.0f} cm' if distance is not None and math.isfinite(distance) else 'unavailable')
+            readiness = f'sonar: {sonar}, camera: {"ready" if camera else "unavailable"}'
+            angles = (-10., 10., 0.)
+            phase = min(int(elapsed / .8), 2)
+            measured = sensors.get('motor')
+            if self.io.demo:
+                measured = self.io.command
+            if measured and abs(measured[1] - angles[phase]) <= 2:
+                self.test_angles_seen.add(angles[phase])
+            if elapsed < 2.4:
+                self.test_result = f'Preflight: checking steering at {angles[phase]:.0f} degrees, {readiness}'
+                return 0., angles[phase]
+            reason = (f'Passed: steering commands acknowledged, {readiness}'
+                      if len(self.test_angles_seen) == 3 else 'Failed: missing steering acknowledgement')
+        elif self.test_name == 'pet' and camera and pet_detected:
+            reason = 'Passed: pet detected, stopped'
+        if reason is None and self.test_name != 'avoid' and elapsed >= (5 if self.test_name == 'straight' else 10):
+            reason = 'Passed: straight run complete' if self.test_name == 'straight' else 'Ended: target behavior not observed'
+        clear_no_echo = fresh_no_echo(sensors)
+        if reason is None:
+            # The avoid test makes its own sonar decisions (trigger 150 cm, stop 60 cm); see paws_nav/detour.py.
+            sonar_block = None if self.test_name == 'avoid' else sonar_stop_reason(distance)
+            if sonar_block:
+                reason = 'Stopped: ' + sonar_block
+            elif not clear_no_echo and (distance is None or not 2 <= distance <= 400):
+                reason = 'Stopped: front sonar data unavailable'
+            elif self.test_name == 'avoid':
+                reason, steering, phase = self.obstacle_course_step(sensors, time.monotonic())
+            elif self.test_name == 'pet' and not camera and not clear_no_echo:
+                reason = 'Failed: fresh camera detection required'
+        self.test_tick = time.monotonic()
+        motor = sensors.get('motor')
+        refused = self.previous_manual_throttle > 0 and motor and motor[0] <= 0
+        self.test_refused = self.test_refused + 1 if refused else 0
+        if reason is None and self.test_refused >= 5:
+            reason = 'Failed: ESP32 reports zero throttle'
+        if reason:
+            self.log_sample(sensors, (0., 0.), phase, checkpoint=False)
+            self.stop(reason)
+            return 0., 0.
+        front = 'no echo' if clear_no_echo else f'{distance:.0f} cm'
+        if phase:
+            self.test_result = f'{phase}: {self.detour.y:.1f}/{self.detour.s.route_m:.0f} m estimated, front {front}'
+        else:
+            self.test_result = f'{self.test_name}: {elapsed:.1f} s, front {front}'
+        command = (manual_throttle(DRIVE_TEST_THROTTLE, self.previous_manual_throttle), steering)
+        if self.test_name == "avoid":
+            command = (self.detour.recovery_command(command[0]), steering)
+        self.log_sample(sensors, command, phase)
+        return command
+
