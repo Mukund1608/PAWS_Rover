@@ -1,8 +1,7 @@
 """Boustrophedon (lawnmower) search pattern generator.
 
 Operates purely in local ENU meters on an axis-aligned rectangular search
-area. Boundary conversion from GPS corners to ENU happens upstream via
-gps_utils; this module has no GPS or ROS dependency.
+area. The caller supplies the search boundary in local coordinates.
 """
 
 import numpy as np
@@ -19,7 +18,7 @@ def generate_lawnmower_path(boundary_enu, swath_width_m, start_corner=None):
             lines), in meters. Must be > 0.
         start_corner: optional (east_m, north_m) bbox corner to start from.
             Defaults to the bbox corner closest to the ENU origin (0, 0),
-            i.e. closest to the GPS origin / robot start position.
+            i.e. closest to the rover start position.
 
     Returns:
         (N, 2) numpy array of (east_m, north_m) waypoints tracing the

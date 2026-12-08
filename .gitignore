@@ -1,7 +1,10 @@
+wifi_config.h
 __pycache__/
-*.pyc
 .pytest_cache/
-.venv/
-*.egg-info/
-.DS_Store
-.claude/
+*.pyc
+build*/
+*.tflite
+*.pt
+
+# live test results (node_kit.py writes these; send the JSON files to whoever needs them)
+nav/test_runs/

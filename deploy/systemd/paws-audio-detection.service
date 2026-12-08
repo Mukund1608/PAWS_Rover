@@ -1,0 +1,18 @@
+[Unit]
+Description=PAWS local dog/cat audio detection
+After=paws-microphone.service
+Wants=paws-microphone.service
+
+[Service]
+Environment=PAWS_COMPARE_ALIGNED=1
+User=sdp
+WorkingDirectory=/home/sdp/paws-rover
+ExecStart=/home/sdp/paws-venv/bin/python /home/sdp/paws-rover/nav/scripts/audio_detector.py
+Restart=on-failure
+RestartSec=3
+Nice=10
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=OMP_NUM_THREADS=1
+
+[Install]
+WantedBy=multi-user.target
