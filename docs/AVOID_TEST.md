@@ -119,8 +119,8 @@ to its path. Recalibrate if the camera mount moves or image framing changes.
 
 The JSON fields are `image_size` as [width, height], four `ground_corners_m` pairs as
 [right, forward], four corresponding `corners_px` pairs as [column, row], and grid bounds
-`half_width_m`, `near_m`, and `far_m`. Bounds are 0.8ï¿½3 m half-width, 0.15ï¿½0.45 m near,
-and 2ï¿½5 m far. Floor color is not part of this profile.
+`half_width_m`, `near_m`, and `far_m`. Bounds are 0.8–3 m half-width, 0.15–0.45 m near,
+and 2–5 m far. Floor color is not part of this profile.
 
 Install CPU `onnxruntime` in the Pi virtual environment when enabling this feature.
 The default checkpoint is `nav/vision_models/segformer-b0-ade20k-int8.onnx`.
