@@ -1,11 +1,32 @@
 """Continuous stereo microphone capture with a mono classifier stream; owns no camera or motor serial port."""
-import threading,time,subprocess,re,struct,json,math
+import threading,time,subprocess,re,struct,json,math,os
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 def audio_device():
     result=subprocess.run(["arecord","-l"],capture_output=True,text=True,timeout=3)
     match=re.search(r"card (\d+):.*?device (\d+):",result.stdout)
     return ("hw:"+match[1]+","+match[2]) if match else None
 from collections import deque
+# The two microphones are wired the opposite way round (the left one feeds the right channel), so swap them here,
+# once, for everything downstream: the mono classifier stream, the stereo stream, the direction estimate and the L/R levels.
+# Set PAWS_MIC_SWAP=0 in the service environment if the wiring is ever corrected.
+SWAP_CHANNELS=os.getenv('PAWS_MIC_SWAP','1').strip().lower() not in ('0','false','no','off','')
+def split_stereo(chunk,swap=SWAP_CHANNELS):
+    """Interleaved little-endian int32 stereo bytes -> (chunk, left samples, right samples), channels exchanged when swap."""
+    samples=struct.unpack('<%di'%(len(chunk)//4),chunk)
+    left,right=samples[::2],samples[1::2]
+    if swap:
+        left,right=right,left
+        chunk=struct.pack('<%di'%(len(chunk)//4),*[v for pair in zip(left,right) for v in pair])
+    return chunk,left,right
+# Both microphones sit side by side facing the same way, so the mono stream the classifier listens to is their average:
+# the two hear the same sound, and averaging halves noise that is different on each one.
+# PAWS_MIC_MONO=left or right goes back to a single microphone (after the swap above, left means the physical left one).
+MONO_SOURCE=os.getenv('PAWS_MIC_MONO','mix').strip().lower()
+if MONO_SOURCE not in ('mix','left','right'):MONO_SOURCE='mix'
+def make_mono(left,right,source=MONO_SOURCE):
+    """Little-endian int32 bytes for the mono stream: both channels averaged, or one of them."""
+    samples=left if source=='left' else right if source=='right' else [(a+c)>>1 for a,c in zip(left,right)]
+    return struct.pack('<%di'%len(samples),*samples)
 class Microphone:
     def __init__(self):
         self.condition=threading.Condition()
@@ -26,9 +47,8 @@ class Microphone:
                 while True:
                     chunk=proc.stdout.read(3840)
                     if not chunk:raise RuntimeError("Microphone capture ended")
-                    samples = struct.unpack("<%di" % (len(chunk)//4), chunk)
-                    left, right = samples[::2], samples[1::2]
-                    mono = struct.pack("<%di" % len(left), *left)
+                    chunk, left, right = split_stereo(chunk)
+                    mono = make_mono(left, right)
                     levels = [math.sqrt(sum(x*x for x in channel) / len(channel)) / 2**31
                               for channel in (left, right)]
                     with self.condition:
@@ -57,7 +77,7 @@ microphone=Microphone()
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ('/', '/status'):
-            data=json.dumps(dict(audio_capturing=microphone.live(),audio_channels=1,audio_capture_channels=2,audio_channel_rms=microphone.channel_rms if microphone.live() else None,audio_sample_rate=48000,audio_format='S32_LE',audio_chunks=microphone.sequence,audio_error=microphone.error)).encode()
+            data=json.dumps(dict(audio_capturing=microphone.live(),audio_channels=1,audio_mono_source=MONO_SOURCE,audio_channel_swap=SWAP_CHANNELS,audio_capture_channels=2,audio_channel_rms=microphone.channel_rms if microphone.live() else None,audio_sample_rate=48000,audio_format='S32_LE',audio_chunks=microphone.sequence,audio_error=microphone.error)).encode()
             self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
         elif self.path in ('/audio', '/audio/stereo'):
             stereo = self.path == '/audio/stereo'

@@ -519,3 +519,27 @@ def test_a_rover_that_turns_much_less_than_assumed_is_stopped_not_left_to_wander
 def test_bad_rejoin_settings_are_rejected(changes):
     with pytest.raises(ValueError):
         DetourSettings(**changes).validate()
+
+
+# ---- side choice when one side is blocked (demo: "they may block the right completely") -----------------------------
+
+def test_a_blocked_right_side_sends_the_swerve_left_even_when_the_sonar_alone_starts_it():
+    # several things the camera sees on the right: the automatic choice goes left and clears everything
+    camera_sees = Sim([Box(0, 3.0, width=.4), Box(.8, 2.6, width=.5), Box(1.5, 2.9, width=.5), Box(2.2, 3.2, width=.5)],
+                      wall_y=12.).run()
+    assert camera_sees.course.side == -1 and camera_sees.result.startswith('Passed') and camera_sees.min_gap > .05
+    # the object in the way is one only the sonar sees, the right is blocked by things the camera sees
+    sonar_only = Sim([Box(0, 3.0, width=.4, visible=False), Box(.8, 2.7, width=.7), Box(1.6, 3.0, width=.7)],
+                     wall_y=12.).run()
+    assert sonar_only.course.side == -1 and sonar_only.result.startswith('Passed') and sonar_only.min_gap > .05
+
+
+def test_a_right_side_blocker_the_camera_cannot_see_ends_in_a_safe_stop_not_a_collision():
+    sim = Sim([Box(0, 3.0), Box(.8, 2.7, width=.7, visible=False)], wall_y=12.).run()
+    assert sim.course.side == 1 and sim.result.startswith('Stopped: sonar') and sim.min_gap > .1, (sim.result, sim.min_gap)
+
+
+@pytest.mark.parametrize('scale', [1., .7, .5])
+def test_a_left_swerve_still_clears_when_the_wheels_steer_left_more_weakly(scale):
+    sim = Sim([Box(.15, 3.0)], wall_y=12., left_steer_scale=scale).run()
+    assert sim.course.side == -1 and sim.result.startswith('Passed') and sim.min_gap > .05, (sim.result, sim.min_gap)

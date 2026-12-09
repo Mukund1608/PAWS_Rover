@@ -73,15 +73,30 @@ in `DetourSettings` (nav/paws_nav/detour.py). No echo while heading straight is 
 
 | Flag (`rover_dashboard.py`) | Default | Meaning |
 |---|---|---|
-| `--route-m` | 10 | Distance along the original line |
+| `--route-m` | 7 | Distance along the original line (demo hallway; 10 m was the earlier default) |
 | `--avoid-trigger-cm` | 150 | Sonar range that starts a swerve |
 | `--avoid-stop-cm` | 60 | Sonar range that stops instead of swerving |
 | `--avoid-side` | auto | `auto` = camera picks the side; `left` / `right` forces it |
-| `--avoid-clearance-m` | 0.6 | Sideways distance of the swerve (0.5 for the hallway) |
-| `--avoid-max-offset-m` | 1.5 | Stop if this far sideways of the line (1.1 for the hallway) |
+| `--avoid-clearance-m` | 0.5 | Sideways distance of the swerve (0.5 for the hallway, 0.6 in open space) |
+| `--avoid-max-offset-m` | 1.1 | Stop if this far sideways of the line (1.1 for the hallway, 1.5 in open space) |
 | `--speed-mps` | 0.55 | Speed at 0.12 throttle (also used by the lawnmower's dead reckoning) |
 
 Start-up prints the values in use. Bad values stop the dashboard with a message.
+
+## Demo day settings (Dec 9)
+
+The Pi's dashboard runs with `--avoid-clearance-m 0.5 --avoid-max-offset-m 1.1 --route-m 7`. These are now also the defaults
+of `rover_dashboard.py`, so the repo and the Pi agree (the Pi's systemd drop-in `zz-zz-hallway.conf` still passes them
+explicitly). The swerve side is automatic.
+
+- **Side:** with the right side blocked by things the camera labels (people, chairs, a table) the swerve goes left. On Dec 8
+  the left detour completed in 7 of 8 runs, peaking 0.82-0.87 m sideways (limit 1.1 m). The one stop was something stepping
+  into the sonar beam at 49 cm.
+- **Camera-blind blockers:** a plain box on the right is not seen by the camera, so the rover swerves toward it and stops
+  at the sonar backstop (26 cm in the Dec 8 run). Use objects the camera labels.
+- **Route 7 m:** the run ends when the route is finished, so put the pet where the rover's 2 ft stop point is within about
+  6.5 m along the line, or it ends with "7 m route finished" before the pet is reached.
+- **Left-swerve room:** the sonar read 51-74 cm during left detours in the hallway (backstop 50 cm). Keep the left side clear.
 
 ## Room size matters
 
