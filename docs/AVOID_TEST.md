@@ -83,6 +83,20 @@ in `DetourSettings` (nav/paws_nav/detour.py). No echo while heading straight is 
 
 Start-up prints the values in use. Bad values stop the dashboard with a message.
 
+## Demo day settings (Dec 9)
+
+The Pi's dashboard runs with `--avoid-clearance-m 0.5 --avoid-max-offset-m 1.1 --route-m 7`. They are set in the systemd
+drop-in `/etc/systemd/system/paws-rover.service.d/zz-zz-hallway.conf` on the Pi, not in git. The swerve side is automatic.
+
+- **Side:** with the right side blocked by things the camera labels (people, chairs, a table) the swerve goes left. On Dec 8
+  the left detour completed in 7 of 8 runs, peaking 0.82-0.87 m sideways (limit 1.1 m). The one stop was something stepping
+  into the sonar beam at 49 cm.
+- **Camera-blind blockers:** a plain box on the right is not seen by the camera, so the rover swerves toward it and stops
+  at the sonar backstop (26 cm in the Dec 8 run). Use objects the camera labels.
+- **Route 7 m:** the run ends when the route is finished, so put the pet where the rover's 2 ft stop point is within about
+  6.5 m along the line, or it ends with "7 m route finished" before the pet is reached.
+- **Left-swerve room:** the sonar read 51-74 cm during left detours in the hallway (backstop 50 cm). Keep the left side clear.
+
 ## Room size matters
 
 One full detour (swerve, pass and rejoin) takes about **6.5 m** of route in the simulation. A 20 ft (6.1 m)
