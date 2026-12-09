@@ -47,6 +47,9 @@ class AutoSearch:
         self.started=self.last_tick=self.progress_at=self.clock();self.best=float('inf')
         self.sonar=SonarAvoider(clock=self.clock)
         self.detour = None
+        self.demo_route = demo_route
+        self.pet_approach = None
+        self.pet_capture = None
         self.row_turn = None
         self.row_turn_zero_s = 0.
         self.avoidance = 'CLEAR'
@@ -172,6 +175,32 @@ class AutoSearch:
             self.previous = (.12, 30*body_radius*curvature)
         return self.previous
 
+    def approach_pet(self, sensors, now):
+        animal, confidence, started, x, y, heading = self.pet_approach
+        geometry = sensors.get('pet_geometry', {}).get(animal) if sensors.get('vision_ready') else None
+        score = sensors.get(animal + '_confidence', 0)
+        photo = sensors.get('sighting_jpeg')
+        if geometry and score >= .5 and photo:
+            self.pet_capture = (self.snapshot(), photo)
+        if not geometry or score < .5:
+            reason = 'pet left view'
+        elif geometry[1] >= .78:
+            reason = 'pet reached the camera stopping cue'
+        elif not .35 <= geometry[0] <= .65:
+            reason = 'pet moved away from the driving line'
+        elif math.hypot(self.x-x, self.y-y) >= 1. or now-started >= 2.:
+            reason = 'short approach limit reached'
+        elif (sonar_stop_reason(sensors.get('sonar_cm'))
+              or any(o.closeness >= .6 and o.left_deg <= 12 and o.right_deg >= -12
+                     for o in sensors.get('obstacles', ()))):
+            reason = 'forward clearance limit reached'
+        else:
+            self.reason = 'Approaching confirmed pet'
+            self.previous = compute_ackermann_command(self.yaw, heading, base_throttle=.12, kp=4, max_steering_deg=15)
+            return self.previous
+        self.sighting = animal, max(confidence, score)
+        return self.stop(f'{animal.title()} found - stopped: {reason}')
+
     def step(self,sensors):
         if not self.active:return 0.,0.
         try:
@@ -188,6 +217,8 @@ class AutoSearch:
                 self.yaw=(self.yaw+math.degrees(travel/self.wheelbase*math.tan(wheel_radians))+180)%360-180
             self.x+=travel*math.sin(math.radians(self.yaw));self.y+=travel*math.cos(math.radians(self.yaw))
             if math.hypot(self.x,self.y)>self.plan['radius']:raise ValueError('Estimated radius boundary reached')
+            if self.pet_approach is not None:
+                return self.approach_pet(sensors, now)
             if not sensors.get('vision_ready'):
                 self.dog_hits = self.cat_hits = 0
             frame=sensors.get('frame_id')
@@ -197,7 +228,12 @@ class AutoSearch:
                 self.cat_hits = self.cat_hits+1 if sensors.get('cat_confidence',0)>=.6 else 0
                 if max(self.dog_hits, self.cat_hits) >= 3:
                     animal = 'dog' if self.dog_hits >= self.cat_hits else 'cat'
-                    self.sighting = (animal, sensors[animal + '_confidence'])
+                    score = sensors[animal + '_confidence']
+                    if (self.demo_route and self.rejoined
+                            and (self.detour is None or self.detour.phase == FOLLOW)):
+                        self.pet_approach = (animal, score, now, self.x, self.y, self.yaw)
+                        return self.approach_pet(sensors, now)
+                    self.sighting = (animal, score)
                     return self.stop(animal.title() + ' found - stopped for operator')
             if self.row_turn is not None:
                 return self.step_row_turn(sensors, now, dt)
@@ -259,7 +295,10 @@ class AutoSearch:
                     return self.stop('Heading trial passed: held 90 degrees for 2 seconds')
             self.previous=(cmd.throttle,cmd.steering_deg)
             return self.previous
-        except (ValueError,TypeError,KeyError) as e:return self.stop(str(e))
+        except (ValueError,TypeError,KeyError) as e:
+            if self.pet_approach is not None:
+                self.sighting = self.pet_approach[:2]
+            return self.stop(str(e))
     def snapshot(self):
         return dict(active=self.active,reason=self.reason,plan=self.plan,position=[self.x,self.y],yaw=self.yaw,
                     waypoint=self.index,target_yaw=self.target_yaw,heading_source=self.heading_source,distance_source='Estimated speed',

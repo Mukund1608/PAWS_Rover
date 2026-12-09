@@ -281,12 +281,8 @@ def test_a_log_that_cannot_be_written_does_not_stop_the_test(tmp_path):
     assert log.finish('Stopped: test') is None
 
 
-@pytest.mark.parametrize("rejoined, neutral, expected_pulse", [
-    (True, True, True),
-    (True, False, False),
-    (False, True, False),
-])
-def test_full_search_demo_saves_before_water(runtime, tmp_path, rejoined, neutral, expected_pulse):
+@pytest.mark.parametrize("rejoined, neutral", [(True, True), (True, False), (False, True)])
+def test_full_search_demo_saves_and_stops_without_running_pump(runtime, tmp_path, rejoined, neutral):
     from sightings import Sightings
 
     runtime.sightings = Sightings(tmp_path / "sightings.db")
@@ -297,14 +293,8 @@ def test_full_search_demo_saves_before_water(runtime, tmp_path, rejoined, neutra
         return dict(base_snapshot(), sonar_cm=300, motor=(0, 0) if neutral else (.12, 0),
                     pump_reported=0, sighting_jpeg=b"test photo")
 
-    def pump(on):
-        if on:
-            assert runtime.io.command == (0, 0)
-            assert runtime.sightings.list()[0]["animal"] == "dog"
-        pump_commands.append(on)
-
     runtime.io.snapshot = snapshot
-    runtime.io.pump = pump
+    runtime.io.pump = pump_commands.append
     runtime.sensors = snapshot()
     runtime.command(dict(action="start", owner="test-browser", demo_route=True))
     assert runtime.auto.plan["points"] == [[0., 7.]]
@@ -329,6 +319,25 @@ def test_full_search_demo_saves_before_water(runtime, tmp_path, rejoined, neutra
     rows = runtime.sightings.list()
     assert len(rows) == 1 and runtime.sightings.photo(rows[0]["id"]) == b"test photo"
     assert rows[0]["plan"]["points"] == [[0., 7.]]
-    assert pump_commands.count(True) == int(expected_pulse)
-    if expected_pulse:
-        assert pump_commands[-1] is False
+    assert runtime.mode == "off" and runtime.io.command == (0, 0)
+    assert True not in pump_commands
+
+
+def test_demo_pet_approach_stops_at_image_cue_and_keeps_capture(runtime):
+    auto = runtime.auto
+    sensors = dict(runtime.io.snapshot(), connected=True, imu_ready=True,
+                   vision_ready=True, yaw_deg=0., sonar_cm=300., dog_confidence=.9,
+                   pet_geometry={'dog': (.5, .65)}, sighting_jpeg=b'first')
+    now = 10.
+    auto.clock = lambda: now
+    auto.start(5, sensors, demo_route=True)
+    auto.rejoined = True
+    for frame in range(1, 4):
+        now += .1
+        sensors['frame_id'] = frame
+        auto.step(sensors)
+    assert auto.active and auto.reason == 'Approaching confirmed pet'
+    now += .1
+    sensors.update(frame_id=4, pet_geometry={'dog': (.5, .79)}, sighting_jpeg=b'close')
+    assert auto.step(sensors) == (0., 0.)
+    assert auto.sighting == ('dog', .9) and auto.pet_capture[1] == b'close'

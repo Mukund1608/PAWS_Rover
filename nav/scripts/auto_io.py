@@ -77,7 +77,7 @@ class HardwareIO:
                 finished = time.monotonic()
                 with self.lock:
                     if self.running and generation == self.ground_generation:
-                        self.ground_result = (view, captured, finished - started)
+                        self.ground_result = (view, captured, finished - started, finished)
         except Exception as error:
             with self.lock:
                 self.ground_result = None
@@ -88,11 +88,16 @@ class HardwareIO:
             result = self.ground_result
         if result is None:
             return dict(ground_view=None, ground_frame_id=None, ground_age_s=None, ground_inference_s=None)
-        view, captured, duration = result
+        view, captured, duration, completed = result
         age = time.monotonic() - captured
         return dict(ground_view=view if 0 <= age <= .70 else None,
                     ground_history_view=view if .70 < age <= 1.5 else None,
-                    ground_frame_id=captured, ground_age_s=age, ground_inference_s=duration)
+                    ground_frame_id=captured, ground_age_s=age, ground_inference_s=duration,
+                    ground_completed_s=completed)
+
+    def recording_frame(self):
+        with self.lock:
+            return self.vision.get("at"), self.vision.get("recording_jpeg")
 
     def _vision(self):
         cam=None
@@ -132,7 +137,11 @@ class HardwareIO:
                 pets,obstacles=detect(model,frame,.35,640,set(DEFAULT_OBSTACLE_CLASSES.split(',')),66)
                 frame_id+=1
                 with self.lock:
-                    self.vision=dict(backend="AI HAT+" if isinstance(model,HailoYolo) and not model._using_fallback else "CPU fallback",at=captured,sighting_jpeg=jpeg if pets else None,frame_id=frame_id,obstacles=[d['obstacle'] for d in obstacles],
+                    pet_geometry = {}
+                    for pet in sorted(pets, key=lambda detection: detection['conf'], reverse=True):
+                        x1, _, x2, bottom = pet['box']
+                        pet_geometry.setdefault(pet['label'], ((x1+x2)/(2*rgb.shape[1]), bottom/rgb.shape[0]))
+                    self.vision=dict(recording_jpeg=jpeg, pet_geometry=pet_geometry, backend="AI HAT+" if isinstance(model,HailoYolo) and not model._using_fallback else "CPU fallback",at=captured,sighting_jpeg=jpeg if pets else None,frame_id=frame_id,obstacles=[d['obstacle'] for d in obstacles],
                         dog_confidence=max([d['conf'] for d in pets if d['label']=='dog'] or [0]),
                         cat_confidence=max([d['conf'] for d in pets if d['label']=='cat'] or [0]))
                     self.error=None
@@ -154,8 +163,10 @@ class HardwareIO:
             return dict(connected=status['motor'] is not None,pump_reported=(self.link._latest('PUMP',.5) or (None,))[0],motor=status['motor'],transport=self.link.port,imu_ready=bool(att and att[1]),
                         accel_ready=acc is not None,accel_model=('BMI270' if acc[0] == 270 else 'KX'+str(int(acc[0]))) if acc else None,accel_mps2=list(acc[1:]) if acc else None,
                         gyro_dps=list(imu[3:]) if imu else None, yaw_deg=att[0] if att else None,sonar_cm=status['sonar_cm'], recent_sonar_ranges=status['recent_sonar_ranges'], sonar_state=status.get('sonar_state', 'unavailable'),
-                        detector_backend=v.get('backend') if ready else None,vision_ready=ready,frame_id=v.get('frame_id'),sighting_jpeg=v.get('sighting_jpeg') if ready else None,dog_confidence=v.get('dog_confidence',0),cat_confidence=v.get('cat_confidence',0),
-                        obstacles=v.get('obstacles',[]),camera_error=error or (None if ready else 'Camera/inference stale'),demo=False, **self.ground_snapshot())
+                        detector_backend=v.get('backend') if ready else None,vision_ready=ready,frame_id=v.get('frame_id'),sighting_jpeg=v.get('sighting_jpeg') if ready else None,dog_confidence=v.get('dog_confidence',0),cat_confidence=v.get('cat_confidence',0),pet_geometry=v.get('pet_geometry',{}) if ready else {},
+                        obstacles=v.get('obstacles',[]),camera_error=error or (None if ready else 'Camera/inference stale'),
+                        vision_capture_s=v.get('at'), demo=False, **self.ground_snapshot(),
+                        **{key: status.get(key) for key in ('sonar_received_s','imu_received_s','att_received_s','motor_received_s')})
         except Exception as e:
             with self.lock:v=dict(self.vision);error=self.error;camera_age=time.monotonic()-self.frame_at
             ready=not error and camera_age<.5 and 0<=time.monotonic()-v.get('at',0)<1.5

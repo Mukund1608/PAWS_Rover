@@ -130,11 +130,16 @@ class Esp32Link:
         with self._state_lock:
             sonar = self._latest('SONAR', .35)
             now = self._clock()
+            timestamps = {}
+            for kind, ttl in (('SONAR', .35), ('IMU', .5), ('ATT', .5), ('MOTOR', .5)):
+                sample = self._samples.get(kind)
+                if self._running and sample and sample[0] is not None and 0 <= now-sample[1] < ttl:
+                    timestamps[kind.lower()+'_received_s'] = sample[1]
             recent = tuple(cm for cm, at in self._sonar_ranges if 0 <= now-at < .6) if sonar else ()
         return dict(accel=self.latest_accel(),attitude=self.latest_attitude(),imu=self.latest_imu(),
                     sonar_cm=sonar[0] if sonar else None, recent_sonar_ranges=recent,
                     sonar_state='no_echo' if sonar == () else 'range' if sonar else 'unavailable',
-                    motor=self._latest('MOTOR',.5))
+                    motor=self._latest('MOTOR',.5), **timestamps)
     def send_command(self,throttle,steering_deg,*,manual_sonar_bypass=False,allow_no_echo=False):
         t,s=float(throttle),float(steering_deg)
         if not math.isfinite(t) or not math.isfinite(s):

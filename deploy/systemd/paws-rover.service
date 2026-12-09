@@ -7,7 +7,9 @@ Conflicts=rover-av-test.service
 User=sdp
 WorkingDirectory=/home/sdp/paws-rover
 Environment=PAWS_ESP32_PORT=/dev/ttyAMA0
-ExecStart=/home/sdp/paws-venv/bin/python /home/sdp/paws-rover/nav/scripts/rover_dashboard.py --hardware --obstacle-avoidance --manual-without-sonar --speed-mps 0.54 --host 0.0.0.0 --port 8082
+Environment=PAWS_CHASSIS_PROFILE=/home/sdp/paws-rover/nav/chassis-profile.json
+Environment=PAWS_GROUND_CALIBRATION=/home/sdp/paws-rover/nav/camera-ground-profile.json
+ExecStart=/home/sdp/paws-venv/bin/python /home/sdp/paws-rover/nav/scripts/rover_dashboard.py --hardware --obstacle-avoidance --manual-without-sonar --speed-mps 0.54 --avoid-side auto --host 0.0.0.0 --port 8082
 Restart=on-failure
 RestartSec=3
 KillSignal=SIGINT

@@ -20,13 +20,12 @@ from paws_nav.rover_limits import MAX_STEERING_DEG, MAX_THROTTLE, MIN_FORWARD_SO
 from auto_io import DemoIO,HardwareIO
 from battery_telemetry import BatteryTelemetry
 from sightings import Sightings
+from run_recording import RunCapture
 
 from dashboard_tests import DashboardTests, DRIVE_TEST_THROTTLE, manual_throttle
 from paws_nav.ultrasonic import fresh_no_echo, path_obstacle, sonar_stop_reason
 
 MANUAL_REVERSE_LIMIT = 0.20
-WATER_PULSE_S = .4
-NEUTRAL_SETTLE_S = .6
 
 class Runtime(DashboardTests):
     def __init__(self,io,*,manual_without_sonar=False,imu_only_auto=False,open_loop_auto=False,obstacle_avoidance=False,battery=None,sightings=None,avoid_params=None,**calibration):
@@ -35,6 +34,7 @@ class Runtime(DashboardTests):
         self.avoid_params = dict(avoid_params or {})  # route_m, trigger_cm, stop_cm for the avoid test
         if calibration.get('chassis') is not None:
             self.avoid_params['chassis'] = calibration['chassis']
+        self.capture = RunCapture() if hasattr(io, 'recording_frame') and not getattr(io, 'demo', False) else None
         self.test_log_dir = NAV / 'test_runs'  # run records; only real-rover runs are written
         self.battery = battery
         self.sightings = sightings
@@ -43,9 +43,6 @@ class Runtime(DashboardTests):
         self.sighting_clear_frames = 0
         self.sighting_last_frame = None
         self.shutdown_requested = False
-        self.search_demo = False
-        self.water_wait_until = None
-        self.water_pulse_until = None
         self.manual_without_sonar=manual_without_sonar;self.imu_only_auto=imu_only_auto;self.open_loop_auto=open_loop_auto
         self.obstacle_avoidance=obstacle_avoidance
         self.io=io;self.auto=AutoSearch(require_obstacles=obstacle_avoidance or not (imu_only_auto or open_loop_auto),require_imu=not open_loop_auto,**calibration);self.lock=threading.RLock()
@@ -55,7 +52,6 @@ class Runtime(DashboardTests):
         self.previous_manual_throttle = 0.0
         threading.Thread(target=self.run,daemon=True).start()
     def stop(self,reason='Operator stopped'):
-        self.water_wait_until = self.water_pulse_until = None
         was_test = self.mode == "test"
         if was_test:
             self.test_result = reason
@@ -69,6 +65,8 @@ class Runtime(DashboardTests):
             self.io.send(0,0)
         finally:
             self.update_ground_vision()
+            if self.capture:
+                self.capture.stopped(time.monotonic(), reason)
             if was_test:
                 self.end_test_log(reason)
     def command(self,data):
@@ -110,6 +108,8 @@ class Runtime(DashboardTests):
                 self.owner = owner
                 self.lease = self.test_started = time.monotonic()
                 self.begin_test(name)
+                if name == "avoid" and self.capture and self.test_log_dir:
+                    self.capture.start(self.test_log_dir, "avoid", self.test_started)
                 return
             if action=='start':
                 if self.mode!='off':raise ValueError('Stop before starting a new search')
@@ -118,8 +118,10 @@ class Runtime(DashboardTests):
                 if demo_route and (not self.auto.require_obstacles or not self.auto.require_imu or self.auto.heading_trial):
                     raise ValueError('The full search demo requires normal obstacle avoidance and gyro heading')
                 self.auto.start(data.get('radius'), self.sensors, demo_route=demo_route)
-                self.search_demo = demo_route
-                self.mode='auto';self.owner=owner;self.lease=time.monotonic();return
+                self.mode='auto';self.owner=owner;self.lease=time.monotonic()
+                if demo_route and self.capture and self.test_log_dir:
+                    self.capture.start(self.test_log_dir, 'demo', self.lease)
+                return
             if action=='heartbeat':
                 if self.owner!=owner or self.mode=='off' or time.monotonic()-self.lease>1:
                     raise ValueError('Control ended; press Start again')
@@ -167,21 +169,6 @@ class Runtime(DashboardTests):
                 return
         request(False)
 
-    def water_step(self, sensors, now):
-        motor = sensors.get('motor')
-        if not sensors.get('connected') or (self.water_pulse_until is not None and motor not in ([0, 0], (0, 0))):
-            self.stop('Water stopped: ESP32 link lost or drive no longer neutral')
-        elif self.water_pulse_until is not None:
-            if now >= self.water_pulse_until:
-                self.stop('Dog sighting saved; water pulse finished')
-        elif now >= self.water_wait_until:
-            if motor not in ([0, 0], (0, 0)) or sensors.get('pump_reported') != 0:
-                self.stop('Water skipped: neutral drive and pump off were not confirmed')
-            else:
-                self.io.pump(True)
-                self.water_pulse_until = now + WATER_PULSE_S
-                self.auto.reason = 'Dispensing water'
-
     def run(self):
         while self.running:
             try:
@@ -193,17 +180,16 @@ class Runtime(DashboardTests):
                     if self.pump_requested and (time.monotonic()-self.pump_lease>.5 or not sensors.get('connected')):
                         self.io.pump(False);self.pump_requested=False;self.pump_owner=None
                     if self.mode!='off' and time.monotonic()-self.lease>1:self.stop('Browser heartbeat lost')
+                    run_mode = self.mode
                     command=(0.,0.)
-                    if self.mode == 'auto' and self.water_wait_until is not None:
-                        self.water_step(sensors, time.monotonic())
-                    elif self.mode=='auto':
+                    if self.mode=='auto':
                         command=self.auto.step(sensors)
                         if self.auto.sighting and self.sightings:
-                            photo = sensors.get('sighting_jpeg')
+                            pose, photo = self.auto.pet_capture or (self.auto.snapshot(), sensors.get('sighting_jpeg'))
                             if self.sighting_latched:
                                 self.sighting_status = 'Pet still in view. Existing sighting kept.'
                             elif photo:
-                                pending_sighting = (*self.auto.sighting, self.auto.snapshot(), photo)
+                                pending_sighting = (*self.auto.sighting, pose, photo)
                             else:
                                 self.sighting_status = 'Pet detected, but no photo was available.'
                         if not self.auto.active and pending_sighting is None:
@@ -226,6 +212,11 @@ class Runtime(DashboardTests):
                         self.auto.previous = actual
                     elif self.mode in ('manual','test'):
                         self.previous_manual_throttle = actual[0]
+                    if self.capture:
+                        course = self.detour if run_mode == 'test' else self.auto.detour
+                        reason = self.test_result if run_mode == 'test' else self.auto.reason
+                        self.capture.sample(time.monotonic(), sensors, self.io.recording_frame(), command, actual,
+                                            self.mode, course.phase if course else None, reason)
                     self.update_ground_vision(sensors)
                 if pending_sighting:
                     try:
@@ -236,21 +227,16 @@ class Runtime(DashboardTests):
                             self.sighting_last_frame = sensors.get('frame_id')
                             self.sighting_status = 'Sighting saved.'
                             if self.mode == 'auto' and not self.auto.active:
-                                if (self.search_demo and self.auto.rejoined and pending_sighting[0] == 'dog'
-                                        and hasattr(self.io, 'pump')):
-                                    self.water_wait_until = time.monotonic() + NEUTRAL_SETTLE_S
-                                    self.auto.reason = 'Dog sighting saved; waiting for neutral drive'
-                                else:
-                                    self.mode = 'off'
-                                    self.owner = None
-                                    if self.search_demo and not self.auto.rejoined:
-                                        self.auto.reason = 'Sighting saved; water skipped because the rover had not rejoined'
+                                self.mode = 'off'
+                                self.owner = None
+                                if self.capture:
+                                    self.capture.stopped(time.monotonic(), self.auto.reason)
                     except Exception as error:
                         print(f'Could not save sighting: {error}', flush=True)
                         with self.lock:
                             self.sighting_status = 'Pet detected, but the sighting could not be saved.'
                             if self.mode == 'auto' and not self.auto.active:
-                                self.stop('Water skipped: sighting could not be saved')
+                                self.stop('Pet detected, but the sighting could not be saved')
             except Exception as e:
                 with self.lock:
                     was_test = self.mode == "test"
@@ -271,6 +257,8 @@ class Runtime(DashboardTests):
     def close(self):
         with self.lock:
             self.running=False
+            if self.capture:
+                self.capture.close()
             try:self.stop('Server stopping')
             finally:self.io.close()
 
