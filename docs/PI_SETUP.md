@@ -8,4 +8,6 @@ The camera uses a compatible YOLO HEF in /usr/share/hailo-models or the path sel
 
 The microphone capture service uses arecord and supplies status on port 8080. The audio classifier uses the four TFLite files in nav/audio_models and supplies status on port 8083. Check systemctl status and journalctl -u for paws-microphone, paws-audio-detection and paws-rover. The dashboard is on port 8082.
 
+The two microphones are wired the opposite way round, so `microphone_server.py` swaps the left and right channels once, at capture (`PAWS_MIC_SWAP=0` turns that off if the wiring is corrected). The classifier's mono stream is the average of both microphones (`PAWS_MIC_MONO=left` or `right` goes back to one). The stereo stream stays separate for the direction estimate; set `PAWS_MIC_SPACING_M` to the measured distance between the microphones. Restart paws-microphone after changing any of these.
+
 Install deploy/paws-shutdown-request.py at /usr/local/libexec/paws-shutdown-request.py and install the matching systemd unit from deploy/systemd. The service watches the STM32 request on GPIO6 and requests an orderly Pi shutdown. On an existing Pi, check systemctl cat paws-rover for drop-ins that override ExecStart. The active search should use IMU heading, obstacle avoidance, and --speed-mps 0.54.
